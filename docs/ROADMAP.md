@@ -48,8 +48,8 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Autoplay next episode (across seasons)
 
 ## v0.5.0 — Tracks & music
-- [ ] Choose audio and subtitle streams (from `MediaStreams`), pass to mpv
-- [ ] External subtitles: `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
+- [x] Choose audio and subtitle streams (from `MediaStreams`), pass to mpv
+- [x] External subtitles: `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
 - [x] Music: artists → albums → tracks, play queue, in-terminal playback (no window)
 - [ ] Shuffle / repeat
 - [ ] Gapless music (one mpv playlist instead of one mpv per track)

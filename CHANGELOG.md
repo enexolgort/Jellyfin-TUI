@@ -10,10 +10,14 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Home screen: Continue Watching, Next Up, Recently Added and Favorites above
   your libraries.
 - Search: `/` or the [/ Search] button in the header; Enter searches, Esc cancels.
+- Choose audio and subtitles: [⚙ Tracks (t)] opens a picker listing the audio
+  tracks and subtitles (embedded and external) of a movie or episode; Play there
+  starts with your choice. Plain Play keeps using the defaults.
 - Album covers for tracks and series posters for episodes in the details pane;
   tracks show "Artist · Album (track n)".
 
 ### Fixed
+- Action buttons wrap to a second line on narrow terminals instead of being cut off.
 - Autoplay from Continue Watching, search or favorites no longer jumps to an
   episode of another show or a track of another album.
 

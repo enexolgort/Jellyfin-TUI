@@ -5,9 +5,12 @@ use super::action::{Action, Button, Focus, Pane};
 use super::hit::HitMap;
 use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
+use super::tracks::{PickerOutcome, TrackPicker};
 use crate::api::items::PAGE_SIZE;
 use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
+use crate::api::playback::TrackChoices;
 use crate::player::{PlaybackEvent, PlaybackOutcome, PlayerControl};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 /// Start loading the next page when the selection is this close to the end.
 pub const LOAD_AHEAD: usize = 20;
@@ -163,7 +166,13 @@ pub enum Effect {
         change: UserDataChange,
     },
     /// Play an item in mpv (resuming where the user left off).
-    Play { item: Box<BaseItem> },
+    Play {
+        item: Box<BaseItem>,
+        /// Audio/subtitle streams chosen in the track picker; `None` = defaults.
+        tracks: Option<ChosenTracks>,
+    },
+    /// Load the audio and subtitle streams of an item for the track picker.
+    FetchTracks { item_id: String },
     /// Send a command to the running player.
     Control(PlayerControl),
     /// Look up the episode after `episode_id` (autoplay across seasons).
@@ -177,6 +186,23 @@ pub enum Effect {
     WaitImage { key: ImageKey },
     /// Download and decode an image.
     FetchImage { key: ImageKey },
+}
+
+/// Streams picked in the track dialog (Jellyfin stream indexes of one media source).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenTracks {
+    pub media_source_id: Option<String>,
+    pub audio: Option<i32>,
+    /// `Some(-1)` turns subtitles off.
+    pub subtitle: Option<i32>,
+}
+
+/// The open track picker and what it will play.
+pub struct TrackDialog {
+    pub picker: TrackPicker,
+    item: BaseItem,
+    queue: Vec<BaseItem>,
+    media_source_id: Option<String>,
 }
 
 /// What to do when the current playback ends because we stopped it.
@@ -359,6 +385,10 @@ pub enum AppEvent {
     Playback(PlaybackEvent),
     NextEpisode(Result<Option<Box<BaseItem>>, String>),
     Queue(Result<Vec<BaseItem>, String>),
+    Tracks {
+        item_id: String,
+        result: Result<TrackChoices, String>,
+    },
     /// The wait for an image is over; fetch it if it is still wanted.
     ImageDue(ImageKey),
     Image {
@@ -398,7 +428,11 @@ pub struct App {
     /// Items played before the current one in this queue (for Previous).
     history: Vec<BaseItem>,
     after_stop: Option<AfterStop>,
-    pending: Option<(BaseItem, Vec<BaseItem>)>,
+    pending: Option<(BaseItem, Vec<BaseItem>, Option<ChosenTracks>)>,
+    /// The track picker, while open (it takes all input).
+    pub tracks: Option<TrackDialog>,
+    /// Item (and its queue) whose tracks are being loaded for the picker.
+    tracks_request: Option<(BaseItem, Vec<BaseItem>)>,
     /// Play the next item of the queue (or the next episode) when one ends.
     pub autoplay: bool,
     /// Posters, covers and photos.
@@ -434,6 +468,8 @@ impl App {
             images: Images::new(None),
             viewer: false,
             search: None,
+            tracks: None,
+            tracks_request: None,
             hits: HitMap::default(),
             list_height: 10,
             next_id: 0,
@@ -526,6 +562,33 @@ impl App {
                 }
                 effects
             }
+            AppEvent::Tracks { item_id, result } => {
+                let Some((item, queue)) =
+                    self.tracks_request.take().filter(|(i, _)| i.id == item_id)
+                else {
+                    return Vec::new(); // superseded
+                };
+                match result {
+                    Ok(choices) if choices.has_choice() => {
+                        self.status = None;
+                        self.tracks = Some(TrackDialog {
+                            picker: TrackPicker::new(&choices).with_title(display_title(&item)),
+                            media_source_id: choices.media_source_id.clone(),
+                            item,
+                            queue,
+                        });
+                        Vec::new()
+                    }
+                    Ok(_) => {
+                        // one audio track, no subtitles: nothing to choose
+                        self.begin(item, queue, None)
+                    }
+                    Err(e) => {
+                        self.error(format!("Could not load the tracks: {e}"));
+                        Vec::new()
+                    }
+                }
+            }
             AppEvent::ImageDue(key) => {
                 let waiting = matches!(self.images.get(&key), Some(ImageEntry::Waiting));
                 if waiting && self.wanted_image().as_ref() == Some(&key) {
@@ -551,7 +614,7 @@ impl App {
                 Vec::new()
             }
             AppEvent::NextEpisode(result) => match result {
-                Ok(Some(episode)) if self.now_playing.is_none() => self.start_item(*episode),
+                Ok(Some(episode)) if self.now_playing.is_none() => self.start_item(*episode, None),
                 Ok(Some(_)) => Vec::new(), // the user started something else meanwhile
                 Ok(None) => {
                     self.info("No more episodes");
@@ -566,7 +629,7 @@ impl App {
                 Ok(items) => {
                     let mut items = items.into_iter().filter(|i| !is_container(i));
                     match items.next() {
-                        Some(first) => self.begin(first, items.collect()),
+                        Some(first) => self.begin(first, items.collect(), None),
                         None => {
                             self.info("Nothing to play in there");
                             Vec::new()
@@ -717,6 +780,7 @@ impl App {
                 self.handle_action(b.action())
             }
             Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
+            Action::ChooseTracks => self.choose_tracks(),
             Action::Search => {
                 self.search = Some(String::new());
                 self.status = None;
@@ -806,7 +870,13 @@ impl App {
                 }
             };
         }
-        let queue = match (queue_kind(&item), self.level()) {
+        let queue = self.queue_after(&item);
+        self.begin(item, queue, None)
+    }
+
+    /// Items of the same kind listed after `item` that should play after it.
+    fn queue_after(&self, item: &BaseItem) -> Vec<BaseItem> {
+        match (queue_kind(item), self.level()) {
             (Some(kind), Some(level)) => {
                 // In an album or a season the whole list belongs together; in mixed lists
                 // (home sections, search, favorites) only the same series / album does.
@@ -830,23 +900,27 @@ impl App {
                     .collect()
             }
             _ => Vec::new(),
-        };
-        self.begin(item, queue)
+        }
     }
 
     /// Start a new queue: `item` now, then `queue`. Replaces what is playing.
-    fn begin(&mut self, item: BaseItem, queue: Vec<BaseItem>) -> Vec<Effect> {
+    fn begin(
+        &mut self,
+        item: BaseItem,
+        queue: Vec<BaseItem>,
+        tracks: Option<ChosenTracks>,
+    ) -> Vec<Effect> {
         if self.now_playing.is_some() {
-            self.pending = Some((item, queue));
+            self.pending = Some((item, queue, tracks));
             return self.stop_with(AfterStop::Replace);
         }
         self.history.clear();
         self.queue = queue;
-        self.start_item(item)
+        self.start_item(item, tracks)
     }
 
     /// Launch `item` in the player.
-    fn start_item(&mut self, item: BaseItem) -> Vec<Effect> {
+    fn start_item(&mut self, item: BaseItem, tracks: Option<ChosenTracks>) -> Vec<Effect> {
         let resume = item
             .user_data
             .as_ref()
@@ -873,6 +947,7 @@ impl App {
         });
         vec![Effect::Play {
             item: Box::new(item),
+            tracks,
         }]
     }
 
@@ -935,9 +1010,9 @@ impl App {
                 ));
                 // Something the user asked for still starts; a queue does not run on.
                 if self.after_stop.take() == Some(AfterStop::Replace)
-                    && let Some((item, queue)) = self.pending.take()
+                    && let Some((item, queue, tracks)) = self.pending.take()
                 {
-                    return self.begin(item, queue);
+                    return self.begin(item, queue, tracks);
                 }
                 self.queue.clear();
             }
@@ -981,7 +1056,7 @@ impl App {
         let finished = finished.map(|np| np.item);
         match self.after_stop.take() {
             Some(AfterStop::Replace) => match self.pending.take() {
-                Some((item, queue)) => self.begin(item, queue),
+                Some((item, queue, tracks)) => self.begin(item, queue, tracks),
                 None => Vec::new(),
             },
             Some(AfterStop::Next) => self.advance(finished),
@@ -990,7 +1065,7 @@ impl App {
                     if let Some(f) = finished {
                         self.queue.insert(0, f);
                     }
-                    self.start_item(previous)
+                    self.start_item(previous, None)
                 }
                 None => Vec::new(),
             },
@@ -1014,7 +1089,7 @@ impl App {
         }
         if !self.queue.is_empty() {
             let next = self.queue.remove(0);
-            return self.start_item(next);
+            return self.start_item(next, None);
         }
         match finished {
             Some(f) if f.item_type.as_deref() == Some("Episode") && f.series_id.is_some() => {
@@ -1047,6 +1122,77 @@ impl App {
         let item_id = item.id.clone();
         self.info("Updating…");
         vec![Effect::SetUserData { item_id, change }]
+    }
+
+    // --- track picker ----------------------------------------------------------
+
+    /// Load the selected item's audio and subtitle streams and open the picker.
+    fn choose_tracks(&mut self) -> Vec<Effect> {
+        let Some(item) = self.selected_item().cloned() else {
+            self.info("Nothing selected");
+            return Vec::new();
+        };
+        if is_container(&item) || is_photo(&item) {
+            self.info("Select a movie, episode or track to choose its audio and subtitles");
+            return Vec::new();
+        }
+        self.info("Loading audio and subtitle tracks…");
+        let queue = self.queue_after(&item);
+        let item_id = item.id.clone();
+        self.tracks_request = Some((item, queue));
+        vec![Effect::FetchTracks { item_id }]
+    }
+
+    fn picker_outcome(&mut self, outcome: PickerOutcome) -> Vec<Effect> {
+        let Some(dialog) = self.tracks.take() else {
+            return Vec::new();
+        };
+        match outcome {
+            PickerOutcome::Cancel => Vec::new(),
+            PickerOutcome::Play { audio, subtitle } => {
+                let tracks = ChosenTracks {
+                    media_source_id: dialog.media_source_id,
+                    audio,
+                    subtitle,
+                };
+                self.begin(dialog.item, dialog.queue, Some(tracks))
+            }
+        }
+    }
+
+    /// A key while the track picker is open.
+    pub fn tracks_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> Vec<Effect> {
+        match self.tracks.as_mut().and_then(|d| d.picker.handle_key(key)) {
+            Some(outcome) => self.picker_outcome(outcome),
+            None => Vec::new(),
+        }
+    }
+
+    /// A mouse event while the track picker is open (it is modal: clicks outside do nothing).
+    pub fn tracks_mouse(&mut self, event: MouseEvent, double: bool) -> Vec<Effect> {
+        let Some(dialog) = self.tracks.as_mut() else {
+            return Vec::new();
+        };
+        let (col, row) = (event.column, event.row);
+        let outcome = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if double => {
+                dialog.picker.double_click(col, row)
+            }
+            MouseEventKind::Down(MouseButton::Left) => dialog.picker.click(col, row),
+            MouseEventKind::ScrollUp => {
+                dialog.picker.scroll(col, row, false);
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                dialog.picker.scroll(col, row, true);
+                None
+            }
+            _ => None,
+        };
+        match outcome {
+            Some(outcome) => self.picker_outcome(outcome),
+            None => Vec::new(),
+        }
     }
 
     // --- search ----------------------------------------------------------------
@@ -1457,6 +1603,7 @@ pub mod tests {
         assert_eq!(app.focus, Focus::List);
         let expected = [
             Focus::Button(Button::Play),
+            Focus::Button(Button::Tracks),
             Focus::Button(Button::MarkPlayed),
             Focus::Button(Button::Favorite),
             Focus::List,
@@ -1628,7 +1775,8 @@ pub mod tests {
         assert_eq!(
             fx,
             vec![Effect::Play {
-                item: Box::new(resumed)
+                item: Box::new(resumed),
+                tracks: None,
             }]
         );
         assert!(
@@ -1734,7 +1882,7 @@ pub mod tests {
 
     fn played_id(effects: &[Effect]) -> &str {
         match effects {
-            [Effect::Play { item }] => &item.id,
+            [Effect::Play { item, .. }] => &item.id,
             other => panic!("expected one Play, got {other:?}"),
         }
     }
@@ -2031,5 +2179,97 @@ pub mod tests {
         app.handle_action(Action::Play);
         let queued: Vec<_> = app.queue.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(queued, ["e2"]);
+    }
+
+    fn choices(audio: usize, subtitles: usize) -> TrackChoices {
+        use crate::api::playback::Track;
+        let track = |index: i32, lang: &str| Track {
+            index,
+            language: Some(lang.into()),
+            codec: Some("aac".into()),
+            ..Default::default()
+        };
+        TrackChoices {
+            media_source_id: Some("ms1".into()),
+            audio: (0..audio).map(|i| track(1 + i as i32, "eng")).collect(),
+            subtitles: (0..subtitles)
+                .map(|i| track(10 + i as i32, "fra"))
+                .collect(),
+            default_audio_index: Some(1),
+            default_subtitle_index: None,
+        }
+    }
+
+    fn press(code: ratatui::crossterm::event::KeyCode) -> ratatui::crossterm::event::KeyEvent {
+        ratatui::crossterm::event::KeyEvent::new(
+            code,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        )
+    }
+
+    #[test]
+    fn track_picker_chooses_streams_then_plays() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = showing(vec![episode(1), episode(2)]);
+        assert_eq!(
+            app.handle_action(Action::ChooseTracks),
+            vec![Effect::FetchTracks {
+                item_id: "e1".into()
+            }]
+        );
+        app.handle_event(AppEvent::Tracks {
+            item_id: "e1".into(),
+            result: Ok(choices(2, 1)),
+        });
+        assert!(app.tracks.is_some(), "picker open");
+
+        // second audio track, then the subtitle list: French
+        app.tracks_key(press(KeyCode::Down));
+        app.tracks_key(press(KeyCode::Tab));
+        app.tracks_key(press(KeyCode::Down));
+        let fx = app.tracks_key(press(KeyCode::Enter));
+        assert!(app.tracks.is_none());
+        match &fx[..] {
+            [Effect::Play { item, tracks }] => {
+                assert_eq!(item.id, "e1");
+                let t = tracks.clone().unwrap();
+                assert_eq!(t.media_source_id.as_deref(), Some("ms1"));
+                assert_eq!(t.audio, Some(2));
+                assert_eq!(t.subtitle, Some(10));
+            }
+            other => panic!("expected Play, got {other:?}"),
+        }
+        // the queue still follows, with default tracks
+        assert_eq!(app.queue.len(), 1);
+        assert!(matches!(
+            &ended(&mut app, "e1", true)[..],
+            [Effect::Play { tracks: None, .. }]
+        ));
+    }
+
+    #[test]
+    fn track_picker_cancel_and_nothing_to_choose() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = showing(vec![movie(1)]);
+        app.handle_action(Action::ChooseTracks);
+        app.handle_event(AppEvent::Tracks {
+            item_id: "m1".into(),
+            result: Ok(choices(2, 0)),
+        });
+        assert!(app.tracks_key(press(KeyCode::Esc)).is_empty());
+        assert!(app.tracks.is_none() && app.now_playing.is_none());
+
+        // a single audio track and no subtitles: just play
+        app.handle_action(Action::ChooseTracks);
+        let fx = app.handle_event(AppEvent::Tracks {
+            item_id: "m1".into(),
+            result: Ok(choices(1, 0)),
+        });
+        assert!(app.tracks.is_none());
+        assert!(matches!(&fx[..], [Effect::Play { tracks: None, .. }]));
+
+        // folders have no tracks
+        let mut app = started();
+        assert!(app.handle_action(Action::ChooseTracks).is_empty());
     }
 }
