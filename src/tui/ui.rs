@@ -2,7 +2,10 @@
 //! (and the list scroll offset) back into the app.
 
 use super::action::{Button, Focus, PlayerButton, ViewerButton};
-use super::app::{App, Level, StatusKind, display_title, format_time, is_container, is_photo};
+use super::app::{
+    App, Level, Repeat, StatusKind, display_title, format_time, is_container, is_photo,
+    resume_seconds,
+};
 use super::images::{ImageEntry, ImageKey, ImageSize};
 use super::input::{BINDINGS, Target};
 use crate::api::models::{BaseItem, TICKS_PER_SECOND};
@@ -34,7 +37,7 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
 /// Draw the whole screen and record clickable regions in `app.hits`.
 pub fn render(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
-    let player_height = if app.now_playing.is_some() { 5 } else { 0 };
+    let player_height = if app.now_playing.is_some() { 6 } else { 0 };
     let [header, body, player, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -370,7 +373,9 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
 pub fn button_label(button: Button, item: Option<&BaseItem>) -> &'static str {
     let data = item.and_then(|i| i.user_data.as_ref());
     match button {
+        Button::Play if item.and_then(resume_seconds).is_some() => "[▶ Resume (p)]",
         Button::Play => "[▶ Play (p)]",
+        Button::FromStart => "[⟲ From start (P)]",
         Button::Tracks => "[⚙ Tracks (t)]",
         Button::MarkPlayed if data.is_some_and(|d| d.played) => "[✓ Mark unplayed (w)]",
         Button::MarkPlayed => "[✓ Mark played (w)]",
@@ -387,7 +392,7 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
     let item = app.selected_item().cloned();
     let (mut x, mut y) = (inner.x, inner.y);
     let right = inner.x + inner.width;
-    for button in Button::ALL {
+    for button in app.visible_buttons() {
         let label = button_label(button, item.as_ref());
         let full = Span::raw(label).width() as u16;
         // wrap to the next line rather than cut a button off
@@ -494,8 +499,14 @@ fn render_viewer(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn player_label(button: PlayerButton, paused: bool) -> &'static str {
+fn player_label(button: PlayerButton, paused: bool, repeat: Repeat) -> &'static str {
     match button {
+        PlayerButton::Shuffle => "⇄ Shuffle (S)",
+        PlayerButton::Repeat => match repeat {
+            Repeat::Off => "↻ Repeat: off (R)",
+            Repeat::All => "↻ Repeat: all (R)",
+            Repeat::One => "↻ Repeat: one (R)",
+        },
         PlayerButton::Previous => "◁ Prev (b)",
         PlayerButton::SeekBack => "« 10s ([)",
         PlayerButton::PlayPause if paused => "▶ Resume (x)",
@@ -525,7 +536,12 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
     if inner.height < 3 || inner.width < 10 {
         return;
     }
-    let [info, bar, buttons] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    let [info, bar, buttons] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
 
     // title … position / duration
     let time = match np.duration {
@@ -564,30 +580,39 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
     );
     app.hits.push(bar, Target::Progress);
 
-    // controls
-    let mut x = buttons.x;
+    // controls, wrapping to a second line if needed
+    let (mut x, mut y) = (buttons.x, buttons.y);
     let right = buttons.x + buttons.width;
     for button in PlayerButton::ALL {
-        let label = player_label(button, np.paused);
-        let width = (Span::raw(label).width() as u16).min(right.saturating_sub(x));
+        let label = player_label(button, np.paused, app.repeat);
+        let full = Span::raw(label).width() as u16;
+        if x > buttons.x && x + full > right && y + 1 < buttons.y + buttons.height {
+            x = buttons.x;
+            y += 1;
+        }
+        let width = full.min(right.saturating_sub(x));
         if width == 0 {
             break;
         }
+        let active = match button {
+            PlayerButton::Shuffle => app.shuffle,
+            PlayerButton::Repeat => app.repeat != Repeat::Off,
+            _ => false,
+        };
         let style = if app.focus == Focus::Player(button) && !app.show_help {
             Style::new()
                 .fg(Color::Black)
                 .bg(ACCENT)
                 .add_modifier(Modifier::BOLD)
+        } else if active {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(Color::White)
         };
-        let rect = Rect::new(x, buttons.y, width, 1);
+        let rect = Rect::new(x, y, width, 1);
         frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
         app.hits.push(rect, Target::PlayerButton(button));
         x = x.saturating_add(width + 2);
-        if x >= right {
-            break;
-        }
     }
 }
 
@@ -737,7 +762,9 @@ mod tests {
         assert!(screen.contains("★ 7.7"), "{screen}");
         assert!(screen.contains("Resume at 20:00"), "{screen}");
         assert!(screen.contains("A research psychologist"), "{screen}");
-        assert!(screen.contains("[▶ Play (p)]"), "{screen}");
+        // Paprika has a resume position: Resume, plus a From start button
+        assert!(screen.contains("[▶ Resume (p)]"), "{screen}");
+        assert!(screen.contains("[⟲ From start (P)]"), "{screen}");
         assert!(screen.contains("[✓ Mark played (w)]"), "{screen}");
         assert!(screen.contains("[★ Favorite (f)]"), "{screen}");
         assert!(screen.contains("2/3"), "{screen}");
@@ -759,7 +786,7 @@ mod tests {
         draw(&mut app, 110, 24);
         let row = app.hits.rect_of(Target::ListRow(2)).unwrap();
         assert_eq!(app.hits.at(row.x + 1, row.y), Some(Target::ListRow(2)));
-        for button in Button::ALL {
+        for button in app.visible_buttons() {
             let rect = app.hits.rect_of(Target::Button(button)).unwrap();
             assert_eq!(app.hits.at(rect.x, rect.y), Some(Target::Button(button)));
             assert_eq!(
@@ -984,10 +1011,28 @@ mod tests {
         let mut app = movies_app(); // long labels: Mark unplayed, Unfavorite
         for width in [80, 110, 160] {
             let screen = draw(&mut app, width, 24);
-            for button in Button::ALL {
+            for button in app.visible_buttons() {
                 let label = button_label(button, app.selected_item());
                 assert!(screen.contains(label), "{width} cols: {label}\n{screen}");
             }
+        }
+    }
+
+    #[test]
+    fn player_bar_wraps_and_shows_shuffle_and_repeat() {
+        let mut app = movies_app();
+        app.handle_action(Action::Down); // a movie
+        app.handle_action(Action::Down);
+        app.handle_action(Action::Up);
+        app.handle_action(Action::Play);
+        app.handle_action(Action::CycleRepeat);
+        for width in [80, 110] {
+            let out = draw(&mut app, width, 30);
+            for button in PlayerButton::ALL {
+                let label = player_label(button, false, app.repeat);
+                assert!(out.contains(label), "{width} cols: {label}\n{out}");
+            }
+            assert!(out.contains("↻ Repeat: all (R)"), "{out}");
         }
     }
 }
