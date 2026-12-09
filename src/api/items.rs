@@ -44,6 +44,31 @@ pub fn items_query(user_id: &str, parent_id: &str, start_index: u32, limit: u32)
 }
 
 /// Query for `GET /Shows/{seriesId}/Seasons`.
+/// Tracks of an album, in disc/track order.
+pub fn tracks_query(user_id: &str, album_id: &str, start_index: u32, limit: u32) -> Query {
+    let mut query = common_query(user_id);
+    query.push(("parentId", album_id.to_string()));
+    paging(&mut query, start_index, limit);
+    query.push((
+        "sortBy",
+        "ParentIndexNumber,IndexNumber,SortName".to_string(),
+    ));
+    query.push(("sortOrder", "Ascending".to_string()));
+    query
+}
+
+/// Albums of an artist (artists are not the parents of their albums in Jellyfin).
+pub fn artist_albums_query(user_id: &str, artist_id: &str, start_index: u32, limit: u32) -> Query {
+    let mut query = common_query(user_id);
+    query.push(("albumArtistIds", artist_id.to_string()));
+    query.push(("includeItemTypes", "MusicAlbum".to_string()));
+    query.push(("recursive", "true".to_string()));
+    paging(&mut query, start_index, limit);
+    query.push(("sortBy", "ProductionYear,SortName".to_string()));
+    query.push(("sortOrder", "Ascending".to_string()));
+    query
+}
+
 pub fn seasons_query(user_id: &str) -> Query {
     common_query(user_id)
 }
@@ -103,6 +128,54 @@ impl Client {
         self.execute_json(Method::GET, &path, &borrowed(&query), None)
             .await
     }
+
+    pub async fn album_tracks(
+        &self,
+        user_id: &str,
+        album_id: &str,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<ItemsResult<BaseItem>> {
+        let query = tracks_query(user_id, album_id, start_index, limit);
+        self.execute_json(Method::GET, "Items", &borrowed(&query), None)
+            .await
+    }
+
+    pub async fn artist_albums(
+        &self,
+        user_id: &str,
+        artist_id: &str,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<ItemsResult<BaseItem>> {
+        let query = artist_albums_query(user_id, artist_id, start_index, limit);
+        self.execute_json(Method::GET, "Items", &borrowed(&query), None)
+            .await
+    }
+
+    /// The episode after `episode_id` in the series, across season boundaries.
+    pub async fn next_episode(
+        &self,
+        user_id: &str,
+        series_id: &str,
+        episode_id: &str,
+    ) -> Result<Option<BaseItem>> {
+        let mut query = common_query(user_id);
+        query.push(("startItemId", episode_id.to_string()));
+        query.push(("limit", "2".to_string()));
+        let path = format!("Shows/{series_id}/Episodes");
+        let page: ItemsResult<BaseItem> = self
+            .execute_json(Method::GET, &path, &borrowed(&query), None)
+            .await?;
+        Ok(next_after(page.items, episode_id))
+    }
+}
+
+/// The item following `id` in `items` (the list starts at `id`).
+fn next_after(items: Vec<BaseItem>, id: &str) -> Option<BaseItem> {
+    let mut items = items.into_iter().skip_while(|i| i.id != id);
+    items.next()?;
+    items.next()
 }
 
 #[cfg(test)]
@@ -156,5 +229,49 @@ mod tests {
             episodes.items[1].series_name.as_deref(),
             Some("Example Show")
         );
+    }
+
+    #[test]
+    fn track_and_artist_queries() {
+        let q = tracks_query("u", "al1", 0, 100);
+        assert_eq!(get(&q, "parentId"), Some("al1"));
+        assert_eq!(
+            get(&q, "sortBy"),
+            Some("ParentIndexNumber,IndexNumber,SortName")
+        );
+        let q = artist_albums_query("u", "ar1", 0, 100);
+        assert_eq!(get(&q, "albumArtistIds"), Some("ar1"));
+        assert_eq!(get(&q, "includeItemTypes"), Some("MusicAlbum"));
+        assert_eq!(get(&q, "recursive"), Some("true"));
+    }
+
+    #[test]
+    fn next_after_finds_the_following_item() {
+        let item = |id: &str| BaseItem {
+            id: id.into(),
+            ..Default::default()
+        };
+        assert_eq!(next_after(vec![item("a"), item("b")], "a").unwrap().id, "b");
+        assert!(next_after(vec![item("a")], "a").is_none());
+        assert!(next_after(vec![item("x"), item("y")], "a").is_none());
+    }
+
+    #[tokio::test]
+    async fn next_episode_queries_from_the_current_one() {
+        use crate::api::test_server::{Route, TestServer};
+        let server = TestServer::start(vec![Route::json(
+            "GET",
+            "/Shows/sr1/Episodes",
+            r#"{"Items":[{"Id":"e1","Name":"One"},{"Id":"e2","Name":"Two"}],"TotalRecordCount":2}"#,
+        )])
+        .await;
+        let client = crate::api::Client::new(&server.url(), "dev")
+            .unwrap()
+            .with_token("tok");
+        let next = client.next_episode("u", "sr1", "e1").await.unwrap();
+        assert_eq!(next.unwrap().id, "e2");
+        let req = server.single_request();
+        assert_eq!(req.query_param("startItemId"), Some("e1"));
+        assert_eq!(req.query_param("limit"), Some("2"));
     }
 }
