@@ -1,5 +1,6 @@
 //! Typed client for the Jellyfin REST API. Knows nothing about the UI.
 
+pub mod images; // item images (posters, covers, photos)
 pub mod items; // browsing: item lists, seasons, episodes (TUI agent)
 pub mod library; // home screen + user actions: resume, next up, latest, search, played, favorite
 pub mod models;

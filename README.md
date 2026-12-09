@@ -27,6 +27,7 @@ Config lives in `~/.config/jellyfin-tui/config.toml`:
 ```toml
 mouse = true      # mouse support in the interface
 autoplay = true   # play the next track / episode when one ends
+images = true     # posters, covers and photos in the terminal
 ```
 
 Before committing: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.

@@ -6,6 +6,16 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Posters, album covers and photos shown in the terminal: kitty, sixel or
+  iTerm2 graphics when the terminal supports them, colored half-blocks otherwise.
+- Full-screen photo viewer: Enter/Play on a photo; ←/→ (or n/b, mouse wheel,
+  buttons) for previous/next, Esc closes.
+- `images = false` config option to turn images off.
+
+### Fixed
+- Opening a photo no longer fails trying to play it in mpv.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

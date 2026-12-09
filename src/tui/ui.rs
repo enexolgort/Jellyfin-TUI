@@ -1,8 +1,9 @@
 //! Rendering of the app state. The only side effect is recording clickable regions
 //! (and the list scroll offset) back into the app.
 
-use super::action::{Button, Focus, PlayerButton};
-use super::app::{App, Level, StatusKind, display_title, format_time, is_container};
+use super::action::{Button, Focus, PlayerButton, ViewerButton};
+use super::app::{App, Level, StatusKind, display_title, format_time, is_container, is_photo};
+use super::images::{ImageEntry, ImageKey, ImageSize};
 use super::input::{BINDINGS, Target};
 use crate::api::models::{BaseItem, TICKS_PER_SECOND};
 use ratatui::Frame;
@@ -10,6 +11,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui_image::StatefulImage;
 
 const ACCENT: Color = Color::Yellow;
 
@@ -53,6 +55,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_player(frame, app, player);
     }
     render_status(frame, app, status);
+    if app.viewer {
+        render_viewer(frame, app);
+    }
     if app.show_help {
         render_help(frame, app);
     }
@@ -287,7 +292,33 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         return;
     };
-    let lines = details_lines(item);
+    let item = item.clone();
+    // Poster/cover beside the text, or a photo above it.
+    let inner = if app.images.enabled() && item.has_primary_image() && !app.viewer {
+        let key = ImageKey {
+            item_id: item.id.clone(),
+            size: ImageSize::Poster,
+        };
+        if is_photo(&item) {
+            let [image, text] =
+                Layout::vertical([Constraint::Percentage(70), Constraint::Min(2)]).areas(inner);
+            render_image(frame, app, &[key], image);
+            text
+        } else {
+            let width = (inner.width / 3).clamp(8, 30);
+            let [image, _, text] = Layout::horizontal([
+                Constraint::Length(width),
+                Constraint::Length(1),
+                Constraint::Min(10),
+            ])
+            .areas(inner);
+            render_image(frame, app, &[key], image);
+            text
+        }
+    } else {
+        inner
+    };
+    let lines = details_lines(&item);
     let max_scroll = wrapped_height(&lines, inner.width).saturating_sub(inner.height as usize);
     app.details_scroll = app.details_scroll.min(max_scroll as u16);
     frame.render_widget(
@@ -341,6 +372,84 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
         if x >= right {
             break;
         }
+    }
+}
+
+/// Draw the first of `keys` that is ready; otherwise say what is happening.
+fn render_image(frame: &mut Frame, app: &mut App, keys: &[ImageKey], area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(key) = keys
+        .iter()
+        .find(|k| matches!(app.images.get(k), Some(ImageEntry::Ready(_))))
+        && let Some(ImageEntry::Ready(protocol)) = app.images.get_mut(key)
+    {
+        frame.render_stateful_widget(StatefulImage::default(), area, protocol.as_mut());
+        return;
+    }
+    let text = match keys.first().and_then(|k| app.images.get(k)) {
+        Some(ImageEntry::Failed) => "No image",
+        _ => "Loading image…",
+    };
+    frame.render_widget(
+        Paragraph::new(text).style(Style::new().fg(Color::DarkGray)),
+        area,
+    );
+}
+
+fn viewer_label(button: ViewerButton) -> &'static str {
+    match button {
+        ViewerButton::Previous => "[◁ Previous (←)]",
+        ViewerButton::Close => "[✕ Close (Esc)]",
+        ViewerButton::Next => "[Next (→) ▷]",
+    }
+}
+
+/// The full-screen photo viewer, showing the selected item.
+fn render_viewer(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    app.hits.push(area, Target::Viewer);
+    let Some(item) = app.selected_item().cloned() else {
+        return;
+    };
+    let mut title = item.name.clone();
+    if let Some((i, n)) = app.photo_position() {
+        title.push_str(&format!(" · {i}/{n}"));
+    }
+    let block = pane_block(title, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [image, buttons] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    // the full-size photo; the poster stands in while it loads
+    let keys = [ImageSize::Full, ImageSize::Poster].map(|size| ImageKey {
+        item_id: item.id.clone(),
+        size,
+    });
+    render_image(frame, app, &keys, image);
+
+    let labels = ViewerButton::ALL.map(viewer_label);
+    let total: u16 = labels
+        .iter()
+        .map(|l| Span::raw(*l).width() as u16 + 2)
+        .sum();
+    let mut x = buttons.x + buttons.width.saturating_sub(total) / 2;
+    for (button, label) in ViewerButton::ALL.into_iter().zip(labels) {
+        let width =
+            (Span::raw(label).width() as u16).min((buttons.x + buttons.width).saturating_sub(x));
+        if width == 0 {
+            break;
+        }
+        let rect = Rect::new(x, buttons.y, width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(label, Style::new().fg(Color::White))),
+            rect,
+        );
+        app.hits.push(rect, Target::ViewerButton(button));
+        x = x.saturating_add(width + 2);
     }
 }
 
@@ -535,6 +644,20 @@ mod tests {
         out
     }
 
+    /// Cells painted in the test image's red (as foreground or background).
+    fn red_cells(app: &mut App) -> usize {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let red = Color::Rgb(200, 30, 30);
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| c.bg == red || c.fg == red)
+            .count()
+    }
+
     fn movies_app() -> App {
         let mut app = started();
         let fx = app.handle_action(Action::Open);
@@ -672,6 +795,69 @@ mod tests {
         assert!(
             app.hits
                 .rect_of(Target::PlayerButton(PlayerButton::Stop))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn photos_render_in_details_and_viewer() {
+        use crate::tui::app::{AppEvent, Effect};
+        use crate::tui::images::Images;
+        let mut app = started();
+        app.images = Images::new(Some(ratatui_image::picker::Picker::halfblocks()));
+        let fx = app.handle_action(Action::Open);
+        let photo = BaseItem {
+            id: "p0".into(),
+            name: "Beach".into(),
+            item_type: Some("Photo".into()),
+            ..Default::default()
+        };
+        deliver(
+            &mut app,
+            fx,
+            crate::api::models::ItemsResult {
+                items: vec![photo],
+                total_record_count: 1,
+            },
+        );
+        // requested but not there yet
+        app.image_effects();
+        assert!(draw(&mut app, 110, 30).contains("Loading image…"));
+
+        let poster = ImageKey {
+            item_id: "p0".into(),
+            size: ImageSize::Poster,
+        };
+        let mut img = image::RgbImage::new(600, 600);
+        for p in img.pixels_mut() {
+            *p = image::Rgb([200, 30, 30]);
+        }
+        app.handle_event(AppEvent::Image {
+            key: poster,
+            result: Ok(Box::new(image::DynamicImage::ImageRgb8(img))),
+        });
+        let out = draw(&mut app, 110, 30);
+        assert!(!out.contains("Loading image…"), "{out}");
+        let details = red_cells(&mut app);
+        assert!(details > 20, "image drawn ({details} cells)\n{out}");
+
+        // viewer: full-screen, poster stands in until the full image arrives
+        app.handle_action(Action::Play);
+        assert!(matches!(
+            app.image_effects()[..],
+            [Effect::WaitImage { .. }]
+        ));
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Beach · 1/1"), "{out}");
+        assert!(out.contains("[✕ Close (Esc)]"), "{out}");
+        let viewer = red_cells(&mut app);
+        assert!(
+            viewer > details,
+            "poster stands in, larger: {viewer} cells\n{out}"
+        );
+        assert!(
+            app.hits
+                .rect_of(Target::ViewerButton(ViewerButton::Next))
                 .is_some()
         );
     }

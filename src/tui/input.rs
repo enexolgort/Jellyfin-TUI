@@ -1,6 +1,6 @@
 //! Translate terminal input (keys, mouse) into [`Action`]s.
 
-use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP};
+use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP, ViewerButton};
 use super::hit::{ClickTracker, HitMap};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -24,6 +24,10 @@ pub enum Target {
     PlayerButton(PlayerButton),
     /// The progress bar of the player (click to seek).
     Progress,
+    /// The photo viewer (covers the whole screen while open).
+    Viewer,
+    /// A photo-viewer button.
+    ViewerButton(ViewerButton),
 }
 
 impl Target {
@@ -31,6 +35,8 @@ impl Target {
         match self {
             Target::List | Target::ListRow(_) => Some(Pane::List),
             Target::Details | Target::Button(_) => Some(Pane::Details),
+            // the wheel over the photo viewer steps through photos
+            Target::Viewer | Target::ViewerButton(_) => Some(Pane::List),
             Target::Help | Target::PlayerButton(_) | Target::Progress => None,
         }
     }
@@ -56,6 +62,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("b", "previous (restarts if past 5 s)"),
     ("s", "stop playback, clear the queue"),
     ("r", "reload list"),
+    ("← / →", "photo viewer: previous / next photo (Esc closes)"),
     ("?", "toggle this help"),
     ("q / Ctrl+C", "quit"),
     (
@@ -116,6 +123,19 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
     })
 }
 
+/// Keys while the photo viewer is open: ←/→ (and h/l) step through photos
+/// instead of going back / opening.
+pub fn viewer_key_to_action(key: KeyEvent) -> Option<Action> {
+    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => return Some(Action::Previous),
+            KeyCode::Right | KeyCode::Char('l') => return Some(Action::Next),
+            _ => {}
+        }
+    }
+    key_to_action(key)
+}
+
 /// Map a mouse event to an action using the hit map of the last render.
 pub fn mouse_to_action(
     event: MouseEvent,
@@ -135,6 +155,8 @@ pub fn mouse_to_action(
                 Target::Button(b) => Action::Press(b),
                 Target::Help => Action::Back,
                 Target::PlayerButton(b) => Action::PressPlayer(b),
+                Target::ViewerButton(b) => Action::PressViewer(b),
+                Target::Viewer => return None,
                 Target::Progress => {
                     let rect = hits.rect_of(Target::Progress)?;
                     let offset = u32::from(event.column.saturating_sub(rect.x));
@@ -364,5 +386,22 @@ mod tests {
             mouse_to_action(mouse(left, 12, 21), &hits, &mut clicks, now),
             Some(Action::PressPlayer(PlayerButton::Next))
         );
+    }
+
+    #[test]
+    fn viewer_arrows_step_through_photos() {
+        assert_eq!(
+            viewer_key_to_action(key(KeyCode::Left)),
+            Some(Action::Previous)
+        );
+        assert_eq!(
+            viewer_key_to_action(key(KeyCode::Right)),
+            Some(Action::Next)
+        );
+        assert_eq!(
+            viewer_key_to_action(key(KeyCode::Char('l'))),
+            Some(Action::Next)
+        );
+        assert_eq!(viewer_key_to_action(key(KeyCode::Esc)), Some(Action::Back));
     }
 }

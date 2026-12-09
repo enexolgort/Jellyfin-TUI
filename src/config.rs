@@ -24,6 +24,9 @@ pub struct Config {
     /// When an item ends, play the next track / episode automatically.
     #[serde(default = "default_true")]
     pub autoplay: bool,
+    /// Show posters, covers and photos in the terminal.
+    #[serde(default = "default_true")]
+    pub images: bool,
 }
 
 fn default_true() -> bool {
@@ -38,6 +41,7 @@ impl Default for Config {
             device_id: uuid::Uuid::new_v4().simple().to_string(),
             mouse: true,
             autoplay: true,
+            images: true,
         }
     }
 }
