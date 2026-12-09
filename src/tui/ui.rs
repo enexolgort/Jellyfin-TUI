@@ -211,6 +211,24 @@ fn details_lines(item: &BaseItem) -> Vec<Line<'static>> {
         }
         lines.push(Line::styled(sub, Style::new().fg(Color::Cyan)));
     }
+    // music: artist · album (track n)
+    let music: Vec<String> = [
+        item.album_artist.clone(),
+        item.album.clone().filter(|a| *a != item.name),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect();
+    if !music.is_empty() {
+        let mut sub = music.join(" · ");
+        if item.item_type.as_deref() == Some("Audio")
+            && let Some(n) = item.index_number
+        {
+            sub.push_str(&format!(" (track {n})"));
+        }
+        lines.push(Line::styled(sub, Style::new().fg(Color::Cyan)));
+    }
 
     let mut meta = Vec::new();
     if let Some(kind) = &item.item_type {
@@ -294,9 +312,10 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let item = item.clone();
     // Poster/cover beside the text, or a photo above it.
-    let inner = if app.images.enabled() && item.has_primary_image() && !app.viewer {
+    let image_id = item.image_item_id().map(str::to_string);
+    let inner = if let Some(image_id) = image_id.filter(|_| app.images.enabled() && !app.viewer) {
         let key = ImageKey {
-            item_id: item.id.clone(),
+            item_id: image_id,
             size: ImageSize::Poster,
         };
         if is_photo(&item) {
@@ -860,5 +879,52 @@ mod tests {
                 .rect_of(Target::ViewerButton(ViewerButton::Next))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn tracks_borrow_the_album_cover_and_show_artist_and_album() {
+        use crate::tui::app::{AppEvent, Effect};
+        use crate::tui::images::Images;
+        let mut app = started();
+        app.images = Images::new(Some(ratatui_image::picker::Picker::halfblocks()));
+        let fx = app.handle_action(Action::Open);
+        let track = |i: usize| BaseItem {
+            id: format!("t{i}"),
+            name: format!("Song {i}"),
+            item_type: Some("Audio".into()),
+            album: Some("Blue Album".into()),
+            album_artist: Some("Band".into()),
+            album_id: Some("al1".into()),
+            album_primary_image_tag: Some("tag".into()),
+            index_number: Some(i as i32),
+            ..Default::default()
+        };
+        deliver(
+            &mut app,
+            fx,
+            crate::api::models::ItemsResult {
+                items: vec![track(1), track(2)],
+                total_record_count: 2,
+            },
+        );
+        let cover = ImageKey {
+            item_id: "al1".into(),
+            size: ImageSize::Poster,
+        };
+        assert_eq!(
+            app.image_effects(),
+            vec![Effect::WaitImage { key: cover.clone() }]
+        );
+        app.handle_event(AppEvent::ImageDue(cover.clone()));
+        app.handle_event(AppEvent::Image {
+            key: cover,
+            result: Ok(Box::new(image::DynamicImage::new_rgb8(600, 600))),
+        });
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Band · Blue Album (track 1)"), "{out}");
+        assert!(!out.contains("Loading image…"), "{out}");
+        // the next track of the same album reuses the cached cover
+        app.handle_action(Action::Down);
+        assert!(app.image_effects().is_empty());
     }
 }
