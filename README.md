@@ -22,6 +22,13 @@ cargo build --release
 ./target/release/jellyfin-tui libraries
 ```
 
+Config lives in `~/.config/jellyfin-tui/config.toml`:
+
+```toml
+mouse = true      # mouse support in the interface
+autoplay = true   # play the next track / episode when one ends
+```
+
 Before committing: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
 
 ## Contributing

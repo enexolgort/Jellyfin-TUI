@@ -15,6 +15,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   watched state stay in sync with other Jellyfin apps. Shown in the status bar.
 - Mark played (`w`) and Favorite (`f`) buttons.
 - `jellyfin-tui play <item-id>` command.
+- Music plays straight from the terminal (no mpv window), controlled from the TUI.
+- Player bar while something plays: title, time, clickable progress bar and buttons
+  ◁ Prev (`b`), « 10s (`[`), Pause (`x`), 10s » (`]`), ■ Stop (`s`), ▷ Next (`n`).
+- Play queue and autoplay: the rest of an album plays after a track; the next
+  episode plays after an episode, across seasons. Play on an album, season or
+  playlist plays all of it. `autoplay = false` in the config turns it off.
+- Music artists open to their albums; album tracks are listed in track order.
 - API support for Continue Watching, Next Up, Recently Added and search (screens to follow).
 - `mouse = false` config option to turn mouse support off.
 

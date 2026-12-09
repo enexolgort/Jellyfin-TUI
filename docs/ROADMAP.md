@@ -36,7 +36,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Resume from `UserData.PlaybackPositionTicks` (`--start=`)
 - [x] Transcoding fallback via `TranscodingUrl`
 - [ ] Max-bitrate setting in config
-- [ ] Pause/seek/stop controls from the TUI (mpv's own window keys work today)
+- [x] Pause/seek/stop/next/previous controls from the TUI (player bar + keys)
 
 ## v0.4.0 — Home screen & library actions
 API calls for Continue Watching, Next Up, Recently Added and search exist (`src/api/library.rs`); the screens do not yet.
@@ -47,12 +47,14 @@ API calls for Continue Watching, Next Up, Recently Added and search exist (`src/
 - [ ] Search: `GET /Items?searchTerm=…&Recursive=true`
 - [x] Mark played/unplayed: `POST`/`DELETE /UserPlayedItems/{id}`
 - [x] Favorites: `POST`/`DELETE /UserFavoriteItems/{id}`
-- [ ] Autoplay next episode
+- [x] Autoplay next episode (across seasons)
 
 ## v0.5.0 — Tracks & music
 - [ ] Choose audio and subtitle streams (from `MediaStreams`), pass to mpv
 - [ ] External subtitles: `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
-- [ ] Music: artists → albums → tracks, play queue, shuffle/repeat
+- [x] Music: artists → albums → tracks, play queue, in-terminal playback (no window)
+- [ ] Shuffle / repeat
+- [ ] Gapless music (one mpv playlist instead of one mpv per track)
 - [ ] Audio streaming via `/Audio/{id}/universal`
 
 ## v0.6.0 — Polish
