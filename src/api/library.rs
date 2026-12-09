@@ -10,7 +10,9 @@ use anyhow::{Result, bail};
 use reqwest::Method;
 
 /// `fields=` requested for every item list on the home screen and in search.
-pub const ITEM_FIELDS: &str = "Overview,UserData";
+/// User data (played, favorite, resume position) is not an `ItemFields` value;
+/// it is requested separately with `enableUserData=true`.
+pub const ITEM_FIELDS: &str = "Overview,ChildCount";
 
 /// Item types returned by [`Client::search`].
 pub const SEARCH_ITEM_TYPES: &str = "Movie,Series,Episode,MusicAlbum,MusicArtist,Audio";
@@ -42,6 +44,7 @@ impl Client {
                 ("limit", &limit),
                 ("mediaTypes", "Video"),
                 ("fields", ITEM_FIELDS),
+                ("enableUserData", "true"),
                 ("enableImageTypes", "Primary"),
                 ("imageTypeLimit", "1"),
             ],
@@ -60,6 +63,7 @@ impl Client {
                 ("userId", user_id),
                 ("limit", &limit),
                 ("fields", ITEM_FIELDS),
+                ("enableUserData", "true"),
             ],
             None,
         )
@@ -79,6 +83,7 @@ impl Client {
             ("userId", user_id),
             ("limit", limit.as_str()),
             ("fields", ITEM_FIELDS),
+            ("enableUserData", "true"),
         ];
         if let Some(parent_id) = parent_id {
             query.push(("parentId", parent_id));
@@ -105,6 +110,7 @@ impl Client {
                 ("includeItemTypes", SEARCH_ITEM_TYPES),
                 ("limit", &limit),
                 ("fields", ITEM_FIELDS),
+                ("enableUserData", "true"),
             ],
             None,
         )
@@ -184,6 +190,7 @@ mod tests {
         assert_eq!(req.query_param("limit"), Some("12"));
         assert_eq!(req.query_param("mediaTypes"), Some("Video"));
         assert_eq!(req.query_param("fields"), Some(ITEM_FIELDS));
+        assert_eq!(req.query_param("enableUserData"), Some("true"));
         assert_eq!(req.query_param("enableImageTypes"), Some("Primary"));
         assert_eq!(req.query_param("imageTypeLimit"), Some("1"));
 
@@ -211,6 +218,7 @@ mod tests {
         assert_common(&req, "GET", "/Shows/NextUp");
         assert_eq!(req.query_param("limit"), Some("5"));
         assert_eq!(req.query_param("fields"), Some(ITEM_FIELDS));
+        assert_eq!(req.query_param("enableUserData"), Some("true"));
 
         assert_eq!(result.items.len(), 1);
         let ep = &result.items[0];
@@ -234,6 +242,7 @@ mod tests {
         assert_eq!(req.query_param("parentId"), Some("m1"));
         assert_eq!(req.query_param("limit"), Some("16"));
         assert_eq!(req.query_param("fields"), Some(ITEM_FIELDS));
+        assert_eq!(req.query_param("enableUserData"), Some("true"));
 
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].name, "Dune: Part Two");
@@ -268,6 +277,7 @@ mod tests {
         assert_eq!(req.query_param("includeItemTypes"), Some(SEARCH_ITEM_TYPES));
         assert_eq!(req.query_param("limit"), Some("25"));
         assert_eq!(req.query_param("fields"), Some(ITEM_FIELDS));
+        assert_eq!(req.query_param("enableUserData"), Some("true"));
 
         assert_eq!(result.total_record_count, 3);
         let types: Vec<_> = result
