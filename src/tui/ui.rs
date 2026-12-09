@@ -359,6 +359,22 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
                 StatusKind::Info => Style::new().fg(ACCENT),
             },
         ),
+        (None, _) if app.now_playing.is_some() => {
+            let np = app.now_playing.as_ref().unwrap();
+            let icon = if np.paused { "⏸" } else { "▶" };
+            let total = np
+                .duration
+                .map(|d| format!(" / {}", crate::tui::app::format_time(d)))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{icon} {}  {}{total}",
+                    np.title,
+                    crate::tui::app::format_time(np.position)
+                ),
+                Style::new().fg(ACCENT),
+            )
+        }
         (None, Some(l)) if l.loading => ("Loading…".into(), Style::new().fg(Color::Gray)),
         _ => (String::new(), Style::new()),
     };

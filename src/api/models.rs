@@ -50,7 +50,7 @@ pub struct ItemsResult<T> {
 
 /// Any library item: folder, movie, series, season, episode, album, track…
 /// Request extra fields with `Fields=` to fill the optional ones.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[allow(dead_code)] // fields are consumed progressively by the TUI, player and home screen
 pub struct BaseItem {
@@ -79,7 +79,7 @@ pub struct BaseItem {
 }
 
 /// Per-user state of an item.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[allow(dead_code)]
 pub struct UserItemData {

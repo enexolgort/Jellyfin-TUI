@@ -1,4 +1,4 @@
-//! The interactive terminal interface (v0.2.0: browse).
+//! The interactive terminal interface: browse, play, mark played, favorite.
 //!
 //! - `action` — the `Action` enum every input is translated into
 //! - `input` — key → Action and mouse → Action (via [`hit`])
@@ -20,12 +20,13 @@ pub mod ui;
 use crate::api::Client;
 use crate::api::models::{BaseItem, ItemsResult};
 use crate::config::{Config, Session};
+use crate::player::{self, PlayRequest, PlayerControl, PlayerOptions};
 use anyhow::Result;
 use app::{App, AppEvent, Effect, Source, UserDataChange};
 use futures_util::StreamExt;
 use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Run the TUI until the user quits.
@@ -47,14 +48,16 @@ async fn event_loop(
     let mut events = EventStream::new();
     let mut clicks = ClickTracker::new(DOUBLE_CLICK);
 
+    let mut playback: Option<ActivePlayback> = None;
     let effects = app.start();
-    run_effects(effects, &client, user_id, &tx);
+    run_effects(effects, &client, user_id, &tx, &mut playback);
     let mut redraw = true;
     loop {
         if redraw {
             terminal.draw(|frame| ui::render(frame, app))?;
         }
         if app.should_quit {
+            stop_playback(playback.take()).await;
             return Ok(());
         }
         redraw = true;
@@ -77,7 +80,22 @@ async fn event_loop(
             },
             Some(event) = rx.recv() => app.handle_event(event),
         };
-        run_effects(effects, &client, user_id, &tx);
+        run_effects(effects, &client, user_id, &tx, &mut playback);
+    }
+}
+
+/// The playback running in the background, if any.
+struct ActivePlayback {
+    controls: mpsc::UnboundedSender<PlayerControl>,
+    /// Forwards player events to the app; ends after the last event.
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+/// Stop mpv and give the session a moment to report the position to the server.
+async fn stop_playback(playback: Option<ActivePlayback>) {
+    if let Some(p) = playback.filter(|p| !p.forwarder.is_finished()) {
+        let _ = p.controls.send(PlayerControl::Stop);
+        let _ = tokio::time::timeout(Duration::from_secs(5), p.forwarder).await;
     }
 }
 
@@ -87,9 +105,28 @@ fn run_effects(
     client: &Client,
     user_id: &str,
     tx: &mpsc::UnboundedSender<AppEvent>,
+    playback: &mut Option<ActivePlayback>,
 ) {
     for effect in effects {
         match effect {
+            Effect::Play { item } => {
+                let mut handle = player::spawn_playback(
+                    client.clone(),
+                    PlayRequest::from_item(user_id, &item),
+                    PlayerOptions::default(),
+                );
+                let controls = handle.controls();
+                let tx = tx.clone();
+                let forwarder = tokio::spawn(async move {
+                    while let Some(event) = handle.events.recv().await {
+                        let _ = tx.send(AppEvent::Playback(event));
+                    }
+                });
+                *playback = Some(ActivePlayback {
+                    controls,
+                    forwarder,
+                });
+            }
             Effect::Fetch {
                 level_id,
                 source,

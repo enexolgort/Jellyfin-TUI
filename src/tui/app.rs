@@ -5,7 +5,8 @@ use super::action::{Action, Button, Focus, Pane};
 use super::hit::HitMap;
 use super::input::Target;
 use crate::api::items::PAGE_SIZE;
-use crate::api::models::{BaseItem, ItemsResult, UserItemData};
+use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
+use crate::player::{PlaybackEvent, PlaybackOutcome};
 
 /// Start loading the next page when the selection is this close to the end.
 pub const LOAD_AHEAD: usize = 20;
@@ -126,7 +127,7 @@ impl Level {
 }
 
 /// I/O requested by the app, executed by the event loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Fetch {
         level_id: u64,
@@ -139,6 +140,30 @@ pub enum Effect {
         item_id: String,
         change: UserDataChange,
     },
+    /// Play an item in mpv (resuming where the user left off).
+    Play { item: Box<BaseItem> },
+}
+
+/// What is playing in mpv right now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NowPlaying {
+    pub item_id: String,
+    pub title: String,
+    /// Seconds.
+    pub position: f64,
+    pub duration: Option<f64>,
+    pub paused: bool,
+}
+
+/// `1:02:03` or `2:03`.
+pub fn format_time(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// A played/favorite change requested by the user.
@@ -161,6 +186,7 @@ pub enum AppEvent {
         change: UserDataChange,
         result: Result<UserItemData, String>,
     },
+    Playback(PlaybackEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +213,8 @@ pub struct App {
     pub should_quit: bool,
     /// Vertical scroll of the details text.
     pub details_scroll: u16,
+    /// Set while mpv is playing something.
+    pub now_playing: Option<NowPlaying>,
     /// Clickable regions from the last render.
     pub hits: HitMap<Target>,
     /// Visible list rows in the last render (for PageUp/PageDown).
@@ -205,6 +233,7 @@ impl App {
             status: None,
             should_quit: false,
             details_scroll: 0,
+            now_playing: None,
             hits: HitMap::default(),
             list_height: 10,
             next_id: 0,
@@ -290,6 +319,10 @@ impl App {
     /// Apply a result from a background task.
     pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
+            AppEvent::Playback(event) => {
+                self.on_playback(event);
+                Vec::new()
+            }
             AppEvent::UserData {
                 item_id,
                 change,
@@ -441,14 +474,122 @@ impl App {
 
     // --- library actions (backends arrive in later milestones) -----------------
 
-    /// Play the selected item. TODO(v0.3.0): return an `Effect::Play` for the player.
+    /// Play the selected item in mpv (resuming), unless something is already playing.
     fn play(&mut self) -> Vec<Effect> {
-        let Some(name) = self.selected_item().map(|i| i.name.clone()) else {
+        let Some(item) = self.selected_item().cloned() else {
             self.info("Nothing selected");
             return Vec::new();
         };
-        self.info(format!("Playback arrives in v0.3.0 (would play “{name}”)"));
-        Vec::new()
+        if let Some(np) = &self.now_playing {
+            let msg = format!(
+                "Already playing “{}”: quit mpv (q in its window) first",
+                np.title
+            );
+            self.info(msg);
+            return Vec::new();
+        }
+        if item.is_folder == Some(true) {
+            self.info("Open it (Enter) and choose something to play");
+            return Vec::new();
+        }
+        let resume = item
+            .user_data
+            .as_ref()
+            .map_or(0, |d| d.playback_position_ticks);
+        self.now_playing = Some(NowPlaying {
+            item_id: item.id.clone(),
+            title: item.name.clone(),
+            position: resume as f64 / TICKS_PER_SECOND as f64,
+            duration: item
+                .run_time_ticks
+                .map(|t| t as f64 / TICKS_PER_SECOND as f64),
+            paused: false,
+        });
+        self.info(if resume > 0 {
+            format!(
+                "Resuming “{}” at {}…",
+                item.name,
+                format_time(resume as f64 / TICKS_PER_SECOND as f64)
+            )
+        } else {
+            format!("Starting “{}”…", item.name)
+        });
+        vec![Effect::Play {
+            item: Box::new(item),
+        }]
+    }
+
+    fn on_playback(&mut self, event: PlaybackEvent) {
+        match event {
+            PlaybackEvent::Starting { .. } => {}
+            PlaybackEvent::Started { duration } => {
+                if let Some(np) = &mut self.now_playing {
+                    np.duration = duration.or(np.duration);
+                }
+                self.status = None; // the now-playing line takes over
+            }
+            PlaybackEvent::Position {
+                position,
+                duration,
+                paused,
+            } => {
+                if let Some(np) = &mut self.now_playing {
+                    np.position = position;
+                    np.duration = duration.or(np.duration);
+                    np.paused = paused;
+                }
+            }
+            PlaybackEvent::Paused(paused) => {
+                if let Some(np) = &mut self.now_playing {
+                    np.paused = paused;
+                }
+            }
+            PlaybackEvent::Seeked { position } => {
+                if let Some(np) = &mut self.now_playing {
+                    np.position = position;
+                }
+            }
+            PlaybackEvent::Warning(w) => self.error(format!("Playback: {w}")),
+            PlaybackEvent::Finished(outcome) => self.on_playback_finished(outcome),
+            PlaybackEvent::Failed(e) => {
+                self.now_playing = None;
+                self.error(format!("Playback failed: {e}"));
+            }
+        }
+    }
+
+    fn on_playback_finished(&mut self, outcome: PlaybackOutcome) {
+        let title = self
+            .now_playing
+            .take()
+            .map_or_else(|| "item".to_string(), |np| np.title);
+        // Mirror what the server now knows, without refetching.
+        for item in self
+            .stack
+            .iter_mut()
+            .flat_map(|l| l.items.iter_mut())
+            .filter(|i| i.id == outcome.item_id)
+        {
+            let data = item.user_data.get_or_insert_with(Default::default);
+            if outcome.reached_end {
+                data.played = true;
+                data.playback_position_ticks = 0;
+            } else {
+                data.playback_position_ticks = outcome.position_ticks;
+            }
+        }
+        if let Some(e) = outcome.error {
+            self.error(format!("Playback of “{title}” failed: {e}"));
+        } else if !outcome.stopped_reported {
+            self.error(format!(
+                "Stopped “{title}”, but could not save the position on the server"
+            ));
+        } else if outcome.reached_end {
+            self.info(format!("Finished “{title}”"));
+        } else {
+            let at = format_time(outcome.position_ticks as f64 / TICKS_PER_SECOND as f64);
+            self.info(format!("Stopped “{title}” at {at}"));
+        }
     }
 
     /// Mark the selected item played/unplayed.
@@ -662,11 +803,11 @@ pub mod tests {
             "Libraries › Shows › Example Show › Season 1"
         );
 
-        // Episode → play placeholder, no navigation
+        // Episode → plays it, no navigation
         let fx = app.handle_action(Action::Open);
-        assert!(fx.is_empty());
+        assert!(matches!(fx[..], [Effect::Play { .. }]));
         assert_eq!(app.stack.len(), 4);
-        assert!(app.status.as_ref().unwrap().text.contains("v0.3.0"));
+        assert!(app.now_playing.is_some());
 
         // back up to the root, then one more back stays put
         for depth in [3, 2, 1, 1] {
@@ -898,5 +1039,75 @@ pub mod tests {
             result: Err("not authorized".into()),
         });
         assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
+    }
+
+    #[test]
+    fn play_starts_tracks_and_finishes_playback() {
+        let mut app = started();
+        // libraries are folders: nothing to play
+        assert!(app.handle_action(Action::Play).is_empty());
+        assert!(app.now_playing.is_none());
+
+        let fx = app.handle_action(Action::Open);
+        deliver(&mut app, fx, page(0, 3, 3));
+        let mut resumed = movie(0);
+        resumed.user_data = Some(UserItemData {
+            playback_position_ticks: 90 * TICKS_PER_SECOND,
+            ..Default::default()
+        });
+        app.stack.last_mut().unwrap().items[0] = resumed.clone();
+
+        let fx = app.handle_action(Action::Play);
+        assert_eq!(
+            fx,
+            vec![Effect::Play {
+                item: Box::new(resumed)
+            }]
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Resuming “Movie 000” at 1:30")
+        );
+        // a second Play while mpv runs does not start another one
+        assert!(app.handle_action(Action::Play).is_empty());
+
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Started {
+            duration: Some(5400.0),
+        }));
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Position {
+            position: 125.0,
+            duration: Some(5400.0),
+            paused: true,
+        }));
+        let np = app.now_playing.clone().unwrap();
+        assert_eq!((np.position, np.paused), (125.0, true));
+        assert!(app.status.is_none());
+
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Finished(
+            PlaybackOutcome {
+                item_id: "m0".into(),
+                position_ticks: 5400 * TICKS_PER_SECOND,
+                runtime_ticks: Some(5400 * TICKS_PER_SECOND),
+                reached_end: true,
+                method: crate::api::playback::PlayMethod::DirectPlay,
+                error: None,
+                stopped_reported: true,
+            },
+        )));
+        assert!(app.now_playing.is_none());
+        let data = app.selected_item().unwrap().user_data.clone().unwrap();
+        assert!(data.played);
+        assert_eq!(data.playback_position_ticks, 0);
+        assert!(app.status.as_ref().unwrap().text.contains("Finished"));
+    }
+
+    #[test]
+    fn formats_times() {
+        assert_eq!(format_time(0.0), "0:00");
+        assert_eq!(format_time(125.9), "2:05");
+        assert_eq!(format_time(3723.0), "1:02:03");
     }
 }
