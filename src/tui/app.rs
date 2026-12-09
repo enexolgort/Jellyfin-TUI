@@ -17,8 +17,12 @@ pub const WHEEL_STEP: usize = 3;
 /// Where the items of a level come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// The user's libraries (`/UserViews`).
-    Views,
+    /// The home screen: the sections below, then the user's libraries.
+    Home,
+    /// A home-screen section.
+    Section(Section),
+    /// Search results for `term`.
+    Search { term: String },
     /// Children of a folder (`/Items?parentId=`).
     Children { parent_id: String },
     /// Seasons of a series (`/Shows/{id}/Seasons`).
@@ -51,6 +55,7 @@ impl Source {
     pub fn for_item(item: &BaseItem, parent: &Source) -> Option<Source> {
         let kind = item.item_type.as_deref().unwrap_or_default();
         match kind {
+            HOME_SECTION => Section::from_id(&item.id).map(Source::Section),
             "Series" => Some(Source::Seasons {
                 series_id: item.id.clone(),
             }),
@@ -187,6 +192,81 @@ enum AfterStop {
 
 /// Seconds into an item after which Previous restarts it instead of going back.
 const RESTART_THRESHOLD: f64 = 5.0;
+
+/// A list on the home screen, above the libraries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    ContinueWatching,
+    NextUp,
+    RecentlyAdded,
+    Favorites,
+}
+
+/// `Type` of the made-up items that stand for home sections in the list.
+pub const HOME_SECTION: &str = "HomeSection";
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::ContinueWatching,
+        Section::NextUp,
+        Section::RecentlyAdded,
+        Section::Favorites,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::ContinueWatching => "Continue Watching",
+            Section::NextUp => "Next Up",
+            Section::RecentlyAdded => "Recently Added",
+            Section::Favorites => "Favorites",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Section::ContinueWatching => "section-resume",
+            Section::NextUp => "section-nextup",
+            Section::RecentlyAdded => "section-latest",
+            Section::Favorites => "section-favorites",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The list entry that opens this section.
+    pub fn item(self) -> BaseItem {
+        BaseItem {
+            id: self.id().into(),
+            name: self.title().into(),
+            item_type: Some(HOME_SECTION.into()),
+            is_folder: Some(true),
+            ..Default::default()
+        }
+    }
+}
+
+/// The home screen list: the sections, then the libraries.
+pub fn home_page(views: ItemsResult<BaseItem>) -> ItemsResult<BaseItem> {
+    let mut items: Vec<BaseItem> = Section::ALL.map(Section::item).into();
+    items.extend(views.items);
+    ItemsResult {
+        total_record_count: items.len() as u32,
+        items,
+    }
+}
+
+/// A key typed into the search box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKey {
+    Char(char),
+    Backspace,
+    /// Ctrl+W / Ctrl+Backspace: delete the last word.
+    DeleteWord,
+    Enter,
+    Esc,
+}
 
 /// Photos open in the photo viewer instead of mpv.
 pub fn is_photo(item: &BaseItem) -> bool {
@@ -325,6 +405,8 @@ pub struct App {
     pub images: Images,
     /// The full-screen photo viewer is open (it shows the selected item).
     pub viewer: bool,
+    /// The search box is open, with what has been typed so far.
+    pub search: Option<String>,
     /// Clickable regions from the last render.
     pub hits: HitMap<Target>,
     /// Visible list rows in the last render (for PageUp/PageDown).
@@ -351,6 +433,7 @@ impl App {
             autoplay: true,
             images: Images::new(None),
             viewer: false,
+            search: None,
             hits: HitMap::default(),
             list_height: 10,
             next_id: 0,
@@ -360,7 +443,7 @@ impl App {
     /// Open the root level (the user's libraries).
     pub fn start(&mut self) -> Vec<Effect> {
         self.stack.clear();
-        self.push_level("Libraries", Source::Views)
+        self.push_level("Home", Source::Home)
     }
 
     pub fn level(&self) -> Option<&Level> {
@@ -634,6 +717,11 @@ impl App {
                 self.handle_action(b.action())
             }
             Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
+            Action::Search => {
+                self.search = Some(String::new());
+                self.status = None;
+                Vec::new()
+            }
             Action::TogglePause => self.control(PlayerControl::TogglePause),
             Action::SeekBy(seconds) => self.control(PlayerControl::Seek {
                 seconds: seconds as f64,
@@ -719,13 +807,28 @@ impl App {
             };
         }
         let queue = match (queue_kind(&item), self.level()) {
-            (Some(kind), Some(level)) => level
-                .items
-                .iter()
-                .skip(level.selected + 1)
-                .filter(|i| !is_container(i) && queue_kind(i) == Some(kind))
-                .cloned()
-                .collect(),
+            (Some(kind), Some(level)) => {
+                // In an album or a season the whole list belongs together; in mixed lists
+                // (home sections, search, favorites) only the same series / album does.
+                let whole_list = matches!(
+                    level.source,
+                    Source::Tracks { .. } | Source::Episodes { .. }
+                );
+                level
+                    .items
+                    .iter()
+                    .skip(level.selected + 1)
+                    .filter(|i| !is_container(i) && queue_kind(i) == Some(kind))
+                    .filter(|i| {
+                        whole_list
+                            || match kind {
+                                "Episode" => i.series_id == item.series_id,
+                                _ => i.album_id.is_some() && i.album_id == item.album_id,
+                            }
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => Vec::new(),
         };
         self.begin(item, queue)
@@ -944,6 +1047,36 @@ impl App {
         let item_id = item.id.clone();
         self.info("Updating…");
         vec![Effect::SetUserData { item_id, change }]
+    }
+
+    // --- search ----------------------------------------------------------------
+
+    /// A key typed while the search box is open.
+    pub fn handle_text(&mut self, key: TextKey) -> Vec<Effect> {
+        let Some(text) = self.search.as_mut() else {
+            return Vec::new();
+        };
+        match key {
+            TextKey::Char(c) => text.push(c),
+            TextKey::Backspace => {
+                text.pop();
+            }
+            TextKey::DeleteWord => {
+                let kept = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                text.truncate(kept);
+            }
+            TextKey::Esc => self.search = None,
+            TextKey::Enter => {
+                let term = text.trim().to_string();
+                self.search = None;
+                if term.is_empty() {
+                    return Vec::new();
+                }
+                self.focus = Focus::List;
+                return self.push_level(format!("Search: {term}"), Source::Search { term });
+            }
+        }
+        Vec::new()
     }
 
     // --- images ----------------------------------------------------------------
@@ -1174,7 +1307,7 @@ pub mod tests {
     pub fn started() -> App {
         let mut app = App::new("http://jf.lan:8096", "alice");
         let effects = app.start();
-        assert_eq!(fetch_of(&effects).1, Source::Views);
+        assert_eq!(fetch_of(&effects).1, Source::Home);
         assert!(deliver(&mut app, effects, fixture("views")).is_empty());
         app
     }
@@ -1199,7 +1332,7 @@ pub mod tests {
     fn navigation_stack_series_seasons_episodes() {
         let mut app = started();
         assert_eq!(app.level().unwrap().items.len(), 2);
-        assert_eq!(app.breadcrumb(), "Libraries");
+        assert_eq!(app.breadcrumb(), "Home");
 
         // Shows library → /Items?parentId=t1
         let fx = app.handle_action(Action::Down);
@@ -1235,10 +1368,7 @@ pub mod tests {
             }
         );
         deliver(&mut app, fx, fixture("episodes"));
-        assert_eq!(
-            app.breadcrumb(),
-            "Libraries › Shows › Example Show › Season 1"
-        );
+        assert_eq!(app.breadcrumb(), "Home › Shows › Example Show › Season 1");
 
         // Episode → plays it, no navigation
         let fx = app.handle_action(Action::Open);
@@ -1553,6 +1683,7 @@ pub mod tests {
             item_type: Some("Audio".into()),
             media_type: Some("Audio".into()),
             album_artist: Some("Band".into()),
+            album_id: Some("al1".into()),
             index_number: Some(i as i32),
             ..Default::default()
         }
@@ -1817,5 +1948,88 @@ pub mod tests {
         // q closes the viewer instead of quitting
         app.handle_action(Action::Quit);
         assert!(!app.viewer && !app.should_quit);
+    }
+
+    #[test]
+    fn home_lists_sections_then_libraries_and_opens_them() {
+        let mut app = App::new("http://jf.lan:8096", "alice");
+        let fx = app.start();
+        assert_eq!(fetch_of(&fx).1, Source::Home);
+        deliver(&mut app, fx, home_page(fixture("views")));
+        let names: Vec<_> = app
+            .level()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Continue Watching",
+                "Next Up",
+                "Recently Added",
+                "Favorites",
+                "Movies",
+                "Shows"
+            ]
+        );
+        // a section opens like a folder; playing it is not possible
+        assert!(app.handle_action(Action::Play).is_empty());
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(fetch_of(&fx).1, Source::Section(Section::ContinueWatching));
+        assert_eq!(app.breadcrumb(), "Home › Continue Watching");
+        app.handle_action(Action::Back);
+        app.handle_action(Action::Down);
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(fetch_of(&fx).1, Source::Section(Section::NextUp));
+    }
+
+    #[test]
+    fn search_box_captures_typing_and_opens_results() {
+        let mut app = started();
+        app.handle_action(Action::Search);
+        assert_eq!(app.search.as_deref(), Some(""));
+        for c in "the quit".chars() {
+            app.handle_text(TextKey::Char(c)); // 'q' is text here, not Quit
+        }
+        assert!(!app.should_quit);
+        app.handle_text(TextKey::DeleteWord);
+        assert_eq!(app.search.as_deref(), Some("the "));
+        for c in "matrix".chars() {
+            app.handle_text(TextKey::Char(c));
+        }
+        app.handle_text(TextKey::Backspace);
+        let fx = app.handle_text(TextKey::Enter);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Search {
+                term: "the matri".into()
+            }
+        );
+        assert!(app.search.is_none());
+        assert_eq!(app.breadcrumb(), "Home › Search: the matri");
+
+        // Esc cancels, an empty search does nothing
+        app.handle_action(Action::Search);
+        app.handle_text(TextKey::Char('x'));
+        assert!(app.handle_text(TextKey::Esc).is_empty());
+        assert!(app.search.is_none());
+        app.handle_action(Action::Search);
+        assert!(app.handle_text(TextKey::Enter).is_empty());
+        assert_eq!(app.stack.len(), 2);
+    }
+
+    #[test]
+    fn mixed_lists_only_queue_the_same_series() {
+        let other_show = BaseItem {
+            series_id: Some("sr2".into()),
+            ..episode(7)
+        };
+        // e.g. Continue Watching: Show ep 1, another show, Show ep 2
+        let mut app = showing(vec![episode(1), other_show, episode(2)]);
+        app.handle_action(Action::Play);
+        let queued: Vec<_> = app.queue.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(queued, ["e2"]);
     }
 }

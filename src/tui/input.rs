@@ -1,6 +1,7 @@
 //! Translate terminal input (keys, mouse) into [`Action`]s.
 
 use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP, ViewerButton};
+use super::app::TextKey;
 use super::hit::{ClickTracker, HitMap};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -28,6 +29,8 @@ pub enum Target {
     Viewer,
     /// A photo-viewer button.
     ViewerButton(ViewerButton),
+    /// The search button in the header.
+    SearchButton,
 }
 
 impl Target {
@@ -37,7 +40,9 @@ impl Target {
             Target::Details | Target::Button(_) => Some(Pane::Details),
             // the wheel over the photo viewer steps through photos
             Target::Viewer | Target::ViewerButton(_) => Some(Pane::List),
-            Target::Help | Target::PlayerButton(_) | Target::Progress => None,
+            Target::Help | Target::PlayerButton(_) | Target::Progress | Target::SearchButton => {
+                None
+            }
         }
     }
 }
@@ -61,6 +66,7 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("n", "next in queue (or next episode)"),
     ("b", "previous (restarts if past 5 s)"),
     ("s", "stop playback, clear the queue"),
+    ("/", "search (Enter searches, Esc cancels)"),
     ("r", "reload list"),
     ("← / →", "photo viewer: previous / next photo (Esc closes)"),
     ("?", "toggle this help"),
@@ -99,6 +105,7 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
             'n' => Some(Action::Next),
             'b' => Some(Action::Previous),
             's' => Some(Action::Stop),
+            '/' => Some(Action::Search),
             'r' => Some(Action::Refresh),
             '?' => Some(Action::Help),
             'q' => Some(Action::Quit),
@@ -121,6 +128,23 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
         KeyCode::F(5) => Action::Refresh,
         _ => return None,
     })
+}
+
+/// Keys while the search box is open: text editing only.
+pub fn text_key(key: KeyEvent) -> Option<TextKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('w' | 'h') if ctrl => Some(TextKey::DeleteWord),
+        KeyCode::Char('c') if ctrl => Some(TextKey::Esc),
+        KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(TextKey::DeleteWord)
+        }
+        KeyCode::Char(c) if !ctrl => Some(TextKey::Char(c)),
+        KeyCode::Backspace => Some(TextKey::Backspace),
+        KeyCode::Enter => Some(TextKey::Enter),
+        KeyCode::Esc => Some(TextKey::Esc),
+        _ => None,
+    }
 }
 
 /// Keys while the photo viewer is open: ←/→ (and h/l) step through photos
@@ -157,6 +181,7 @@ pub fn mouse_to_action(
                 Target::PlayerButton(b) => Action::PressPlayer(b),
                 Target::ViewerButton(b) => Action::PressViewer(b),
                 Target::Viewer => return None,
+                Target::SearchButton => Action::Search,
                 Target::Progress => {
                     let rect = hits.rect_of(Target::Progress)?;
                     let offset = u32::from(event.column.saturating_sub(rect.x));
@@ -403,5 +428,29 @@ mod tests {
             Some(Action::Next)
         );
         assert_eq!(viewer_key_to_action(key(KeyCode::Esc)), Some(Action::Back));
+    }
+
+    #[test]
+    fn search_keys_and_button() {
+        assert_eq!(key_to_action(key(KeyCode::Char('/'))), Some(Action::Search));
+        assert_eq!(text_key(key(KeyCode::Char('q'))), Some(TextKey::Char('q')));
+        assert_eq!(text_key(key(KeyCode::Enter)), Some(TextKey::Enter));
+        assert_eq!(text_key(key(KeyCode::Esc)), Some(TextKey::Esc));
+        assert_eq!(
+            text_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Some(TextKey::DeleteWord)
+        );
+        let mut hits = HitMap::default();
+        hits.push(Rect::new(90, 0, 12, 1), Target::SearchButton);
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        assert_eq!(
+            mouse_to_action(
+                mouse(MouseEventKind::Down(MouseButton::Left), 95, 0),
+                &hits,
+                &mut clicks,
+                Instant::now()
+            ),
+            Some(Action::Search)
+        );
     }
 }

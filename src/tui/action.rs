@@ -151,6 +151,8 @@ pub enum Action {
     PressPlayer(PlayerButton),
     /// Press a photo-viewer button (mouse click).
     PressViewer(ViewerButton),
+    /// Open the search box.
+    Search,
     /// Reload the current list.
     Refresh,
     Help,
