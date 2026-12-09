@@ -1,0 +1,38 @@
+{
+  "Items": [
+    {
+      "Name": "Doors & Corners",
+      "ServerId": "f1e2d3c4b5a697887766554433221100",
+      "Id": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "PremiereDate": "2017-02-22T00:00:00.0000000Z",
+      "OfficialRating": "TV-14",
+      "CommunityRating": 8.4,
+      "RunTimeTicks": 26100000000,
+      "ProductionYear": 2017,
+      "IndexNumber": 4,
+      "ParentIndexNumber": 2,
+      "IsFolder": false,
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "280619002004",
+        "ItemId": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+      },
+      "SeriesName": "The Expanse",
+      "SeriesId": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "SeasonId": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "SeasonName": "Season 2",
+      "Overview": "Holden and Miller lead an assault on Thoth Station.",
+      "VideoType": "VideoFile",
+      "ImageTags": { "Primary": "77aa88bb99cc" },
+      "BackdropImageTags": [],
+      "LocationType": "FileSystem",
+      "MediaType": "Video"
+    }
+  ],
+  "TotalRecordCount": 1,
+  "StartIndex": 0
+}

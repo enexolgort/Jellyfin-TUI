@@ -1,0 +1,75 @@
+[
+  {
+    "Name": "Dune: Part Two",
+    "ServerId": "f1e2d3c4b5a697887766554433221100",
+    "Id": "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0",
+    "PremiereDate": "2024-02-27T00:00:00.0000000Z",
+    "OfficialRating": "PG-13",
+    "CommunityRating": 8.2,
+    "RunTimeTicks": 99600000000,
+    "ProductionYear": 2024,
+    "IsFolder": false,
+    "Type": "Movie",
+    "UserData": {
+      "PlaybackPositionTicks": 0,
+      "PlayCount": 0,
+      "IsFavorite": false,
+      "Played": false,
+      "Key": "693134",
+      "ItemId": "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0"
+    },
+    "Overview": "Paul Atreides unites with the Fremen.",
+    "VideoType": "VideoFile",
+    "ImageTags": { "Primary": "abcdef012345" },
+    "BackdropImageTags": ["543210fedcba"],
+    "LocationType": "FileSystem",
+    "MediaType": "Video"
+  },
+  {
+    "Name": "Severance",
+    "ServerId": "f1e2d3c4b5a697887766554433221100",
+    "Id": "e0e1e2e3e4e5e6e7e8e9eaebecedeeef",
+    "OfficialRating": "TV-MA",
+    "CommunityRating": 8.7,
+    "ProductionYear": 2022,
+    "IsFolder": true,
+    "Type": "Series",
+    "UserData": {
+      "UnplayedItemCount": 3,
+      "PlaybackPositionTicks": 0,
+      "PlayCount": 0,
+      "IsFavorite": false,
+      "Played": false,
+      "Key": "371980",
+      "ItemId": "e0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+    },
+    "ChildCount": 2,
+    "Overview": "Mark leads a team of office workers whose memories have been surgically divided.",
+    "ImageTags": { "Primary": "fedcba987654" },
+    "BackdropImageTags": [],
+    "LocationType": "FileSystem"
+  },
+  {
+    "Name": "Random Access Memories",
+    "ServerId": "f1e2d3c4b5a697887766554433221100",
+    "Id": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "PremiereDate": "2013-05-17T00:00:00.0000000Z",
+    "RunTimeTicks": 44690000000,
+    "ProductionYear": 2013,
+    "IsFolder": true,
+    "Type": "MusicAlbum",
+    "UserData": {
+      "PlaybackPositionTicks": 0,
+      "PlayCount": 0,
+      "IsFavorite": false,
+      "Played": false,
+      "Key": "Daft Punk-Random Access Memories",
+      "ItemId": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    },
+    "AlbumArtist": "Daft Punk",
+    "AlbumArtists": [{ "Name": "Daft Punk", "Id": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d" }],
+    "ImageTags": { "Primary": "0123cafe4567" },
+    "BackdropImageTags": [],
+    "LocationType": "FileSystem"
+  }
+]
