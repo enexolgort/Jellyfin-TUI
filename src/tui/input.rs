@@ -1,6 +1,6 @@
 //! Translate terminal input (keys, mouse) into [`Action`]s.
 
-use super::action::{Action, Button, Pane};
+use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP};
 use super::hit::{ClickTracker, HitMap};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -20,6 +20,10 @@ pub enum Target {
     Button(Button),
     /// The help overlay (covers the whole screen while shown).
     Help,
+    /// A player-bar button.
+    PlayerButton(PlayerButton),
+    /// The progress bar of the player (click to seek).
+    Progress,
 }
 
 impl Target {
@@ -27,7 +31,7 @@ impl Target {
         match self {
             Target::List | Target::ListRow(_) => Some(Pane::List),
             Target::Details | Target::Button(_) => Some(Pane::Details),
-            Target::Help => None,
+            Target::Help | Target::PlayerButton(_) | Target::Progress => None,
         }
     }
 }
@@ -46,10 +50,18 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("p", "play"),
     ("w", "mark played / unplayed"),
     ("f", "favorite / unfavorite"),
+    ("x", "pause / resume playback"),
+    ("[ / ]", "seek back / forward 10 s"),
+    ("n", "next in queue (or next episode)"),
+    ("b", "previous (restarts if past 5 s)"),
+    ("s", "stop playback, clear the queue"),
     ("r", "reload list"),
     ("?", "toggle this help"),
     ("q / Ctrl+C", "quit"),
-    ("mouse", "click selects, double-click opens, wheel scrolls"),
+    (
+        "mouse",
+        "click selects, double-click opens, wheel scrolls, click progress to seek",
+    ),
 ];
 
 /// Map a key press to an action. Shift is ignored for characters (`G`, `?`).
@@ -74,6 +86,12 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
             'p' => Some(Action::Play),
             'w' => Some(Action::TogglePlayed),
             'f' => Some(Action::ToggleFavorite),
+            'x' => Some(Action::TogglePause),
+            '[' => Some(Action::SeekBy(-SEEK_STEP)),
+            ']' => Some(Action::SeekBy(SEEK_STEP)),
+            'n' => Some(Action::Next),
+            'b' => Some(Action::Previous),
+            's' => Some(Action::Stop),
             'r' => Some(Action::Refresh),
             '?' => Some(Action::Help),
             'q' => Some(Action::Quit),
@@ -116,6 +134,13 @@ pub fn mouse_to_action(
                 Target::List => Action::FocusList,
                 Target::Button(b) => Action::Press(b),
                 Target::Help => Action::Back,
+                Target::PlayerButton(b) => Action::PressPlayer(b),
+                Target::Progress => {
+                    let rect = hits.rect_of(Target::Progress)?;
+                    let offset = u32::from(event.column.saturating_sub(rect.x));
+                    let width = u32::from(rect.width.max(1));
+                    Action::SeekToPermille((offset * 1000 / width).min(1000) as u16)
+                }
                 Target::Details => return None,
             })
         }
@@ -175,7 +200,18 @@ mod tests {
         for (k, expected) in cases {
             assert_eq!(key_to_action(k), Some(expected), "{k:?}");
         }
-        assert_eq!(key_to_action(key(KeyCode::Char('x'))), None);
+        assert_eq!(key_to_action(key(KeyCode::Char('z'))), None);
+        let player = [
+            ('x', Action::TogglePause),
+            ('[', Action::SeekBy(-10)),
+            (']', Action::SeekBy(10)),
+            ('n', Action::Next),
+            ('b', Action::Previous),
+            ('s', Action::Stop),
+        ];
+        for (c, expected) in player {
+            assert_eq!(key_to_action(key(KeyCode::Char(c))), Some(expected), "{c}");
+        }
         assert_eq!(
             key_to_action(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
             None
@@ -306,6 +342,27 @@ mod tests {
         assert_eq!(
             mouse_to_action(mouse(left, 5, 3), &hits, &mut clicks, Instant::now()),
             Some(Action::Back)
+        );
+    }
+
+    #[test]
+    fn clicking_the_progress_bar_seeks_proportionally() {
+        let mut hits = HitMap::default();
+        hits.push(Rect::new(10, 20, 100, 1), Target::Progress);
+        hits.push(
+            Rect::new(10, 21, 10, 1),
+            Target::PlayerButton(PlayerButton::Next),
+        );
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let now = Instant::now();
+        assert_eq!(
+            mouse_to_action(mouse(left, 35, 20), &hits, &mut clicks, now),
+            Some(Action::SeekToPermille(250))
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 12, 21), &hits, &mut clicks, now),
+            Some(Action::PressPlayer(PlayerButton::Next))
         );
     }
 }

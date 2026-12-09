@@ -21,6 +21,9 @@ pub struct Config {
     /// Enable mouse support in the TUI.
     #[serde(default = "default_true")]
     pub mouse: bool,
+    /// When an item ends, play the next track / episode automatically.
+    #[serde(default = "default_true")]
+    pub autoplay: bool,
 }
 
 fn default_true() -> bool {
@@ -34,6 +37,7 @@ impl Default for Config {
             username: None,
             device_id: uuid::Uuid::new_v4().simple().to_string(),
             mouse: true,
+            autoplay: true,
         }
     }
 }
