@@ -117,6 +117,28 @@ impl Client {
         .await
     }
 
+    /// The user's favorites across all libraries, by name.
+    pub async fn favorites(&self, user_id: &str, limit: u32) -> Result<ItemsResult<BaseItem>> {
+        let limit = limit.to_string();
+        self.execute_json(
+            Method::GET,
+            "Items",
+            &[
+                ("userId", user_id),
+                ("filters", "IsFavorite"),
+                ("recursive", "true"),
+                ("includeItemTypes", SEARCH_ITEM_TYPES),
+                ("sortBy", "SortName"),
+                ("sortOrder", "Ascending"),
+                ("limit", &limit),
+                ("fields", ITEM_FIELDS),
+                ("enableUserData", "true"),
+            ],
+            None,
+        )
+        .await
+    }
+
     /// Mark an item played (`POST`) or unplayed (`DELETE`); returns the new user data.
     pub async fn set_played(
         &self,
@@ -373,5 +395,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("not authorized"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn favorites_filters_recursively() {
+        let server = TestServer::start(vec![Route::json(
+            "GET",
+            "/Items",
+            include_str!("../../tests/fixtures/library_search.json"),
+        )])
+        .await;
+        let client = Client::new(&server.url(), "dev").unwrap().with_token("tok");
+        let result = client.favorites("u1", 100).await.unwrap();
+        assert!(!result.items.is_empty());
+        let req = server.single_request();
+        assert_eq!(req.query_param("filters"), Some("IsFavorite"));
+        assert_eq!(req.query_param("recursive"), Some("true"));
+        assert_eq!(req.query_param("userId"), Some("u1"));
     }
 }
