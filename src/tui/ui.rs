@@ -1,0 +1,549 @@
+//! Rendering of the app state. The only side effect is recording clickable regions
+//! (and the list scroll offset) back into the app.
+
+use super::action::{Button, Focus};
+use super::app::{App, Level, StatusKind, is_container};
+use super::input::{BINDINGS, Target};
+use crate::api::models::{BaseItem, TICKS_PER_SECOND};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+
+const ACCENT: Color = Color::Yellow;
+
+fn pane_block(title: String, focused: bool) -> Block<'static> {
+    let (style, border, marker) = if focused {
+        (
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            BorderType::Thick,
+            "▶ ",
+        )
+    } else {
+        (Style::new().fg(Color::DarkGray), BorderType::Plain, "")
+    };
+    Block::bordered()
+        .border_type(border)
+        .border_style(style)
+        .title(Span::styled(format!(" {marker}{title} "), style))
+}
+
+/// Draw the whole screen and record clickable regions in `app.hits`.
+pub fn render(frame: &mut Frame, app: &mut App) {
+    app.hits.clear();
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    let [list, right] =
+        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
+    let [details, actions] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(right);
+
+    render_header(frame, app, header);
+    render_list(frame, app, list);
+    render_details(frame, app, details);
+    render_actions(frame, app, actions);
+    render_status(frame, app, status);
+    if app.show_help {
+        render_help(frame, app);
+    }
+}
+
+fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+    let line = Line::from(vec![
+        Span::styled(
+            " jellyfin-tui ",
+            Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            " {} @ {} ",
+            app.user,
+            app.server.trim_end_matches('/')
+        )),
+        Span::styled(
+            format!(" {}", app.breadcrumb()),
+            Style::new().fg(Color::Cyan),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// First visible row so that `selected` stays on screen, moving as little as possible.
+pub fn scroll_offset(offset: usize, selected: usize, height: usize) -> usize {
+    if height == 0 || selected < offset {
+        selected
+    } else if selected >= offset + height {
+        selected + 1 - height
+    } else {
+        offset
+    }
+}
+
+fn item_label(item: &BaseItem) -> String {
+    let data = item.user_data.as_ref();
+    let mark = if data.is_some_and(|d| d.played) {
+        "✓ "
+    } else {
+        "  "
+    };
+    let number = match (item.item_type.as_deref(), item.index_number) {
+        (Some("Episode" | "Audio"), Some(n)) => format!("{n}. "),
+        _ => String::new(),
+    };
+    let unplayed = match data.and_then(|d| d.unplayed_item_count) {
+        Some(n) if n > 0 && is_container(item) => format!(" ({n})"),
+        _ => String::new(),
+    };
+    let folder = if is_container(item) { " ›" } else { "" };
+    let fav = if data.is_some_and(|d| d.is_favorite) {
+        " ★"
+    } else {
+        ""
+    };
+    format!("{mark}{number}{}{unplayed}{fav}{folder}", item.name)
+}
+
+fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::List && !app.show_help;
+    let title = app.level().map_or("Libraries".into(), |l| l.title.clone());
+    let block = pane_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.hits.push(area, Target::List);
+    app.list_height = (inner.height as usize).max(1);
+
+    let Some(level) = app.stack.last_mut() else {
+        return;
+    };
+    if level.items.is_empty() {
+        let (text, style) = empty_message(level);
+        frame.render_widget(
+            Paragraph::new(text).style(style).wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+    let height = inner.height as usize;
+    level.offset = scroll_offset(level.offset, level.selected, height);
+    let visible = level
+        .items
+        .iter()
+        .enumerate()
+        .skip(level.offset)
+        .take(height);
+    for (row, (index, item)) in visible.enumerate() {
+        let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        let selected = index == level.selected;
+        let style = match (selected, focused) {
+            (true, true) => Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+            (true, false) => Style::new().bg(Color::DarkGray),
+            _ => Style::new(),
+        };
+        let prefix = if selected { "›" } else { " " };
+        let line = Line::from(format!("{prefix}{}", item_label(item))).style(style);
+        frame.render_widget(Paragraph::new(line).style(style), rect);
+        app.hits.push(rect, Target::ListRow(index));
+    }
+}
+
+fn empty_message(level: &Level) -> (String, Style) {
+    if level.loading {
+        ("Loading…".into(), Style::new().fg(Color::DarkGray))
+    } else if let Some(e) = &level.error {
+        (
+            format!("Could not load: {e}\n\nPress r to retry."),
+            Style::new().fg(Color::Red),
+        )
+    } else {
+        ("(empty)".into(), Style::new().fg(Color::DarkGray))
+    }
+}
+
+/// `1h 42m` / `24m`.
+pub fn format_runtime(ticks: i64) -> String {
+    let minutes = ticks / TICKS_PER_SECOND / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, m) => format!("{h}h {m:02}m"),
+    }
+}
+
+/// `1:02:03` / `4:05`.
+fn format_position(ticks: i64) -> String {
+    let secs = ticks / TICKS_PER_SECOND;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn details_lines(item: &BaseItem) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled(
+        item.name.clone(),
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(series) = &item.series_name {
+        let mut sub = series.clone();
+        if let (Some(s), Some(e)) = (item.parent_index_number, item.index_number) {
+            sub.push_str(&format!(" · S{s:02}E{e:02}"));
+        }
+        lines.push(Line::styled(sub, Style::new().fg(Color::Cyan)));
+    }
+
+    let mut meta = Vec::new();
+    if let Some(kind) = &item.item_type {
+        meta.push(kind.clone());
+    }
+    if let Some(year) = item.production_year {
+        meta.push(year.to_string());
+    }
+    if let Some(ticks) = item.run_time_ticks.filter(|t| *t > 0) {
+        meta.push(format_runtime(ticks));
+    }
+    if let Some(rating) = item.community_rating {
+        meta.push(format!("★ {rating:.1}"));
+    }
+    if let Some(rating) = &item.official_rating {
+        meta.push(rating.clone());
+    }
+    if let Some(n) = item.child_count.filter(|_| is_container(item)) {
+        meta.push(format!("{n} items"));
+    }
+    if !meta.is_empty() {
+        lines.push(Line::styled(
+            meta.join("  ·  "),
+            Style::new().fg(Color::Gray),
+        ));
+    }
+
+    let mut state = Vec::new();
+    if let Some(data) = &item.user_data {
+        if data.played {
+            state.push(Span::styled("✓ Played", Style::new().fg(Color::Green)));
+        } else if is_container(item) {
+            if let Some(n) = data.unplayed_item_count.filter(|n| *n > 0) {
+                state.push(Span::raw(format!("{n} unplayed")));
+            }
+        } else {
+            state.push(Span::raw("Unplayed"));
+        }
+        if data.playback_position_ticks > 0 {
+            state.push(Span::raw(format!(
+                "  Resume at {}",
+                format_position(data.playback_position_ticks)
+            )));
+        }
+        if data.is_favorite {
+            state.push(Span::styled("  ★ Favorite", Style::new().fg(ACCENT)));
+        }
+    }
+    if !state.is_empty() {
+        lines.push(Line::from(state));
+    }
+    if let Some(overview) = item.overview.as_deref().filter(|o| !o.trim().is_empty()) {
+        lines.push(Line::raw(""));
+        lines.extend(overview.lines().map(|l| Line::raw(l.to_string())));
+    }
+    lines
+}
+
+/// Rows the lines occupy when wrapped to `width` (approximation for scroll clamping).
+fn wrapped_height(lines: &[Line], width: u16) -> usize {
+    let width = width.max(1) as usize;
+    lines.iter().map(|l| l.width().max(1).div_ceil(width)).sum()
+}
+
+fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = pane_block("Details".into(), false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.hits.push(area, Target::Details);
+    let Some(item) = app.selected_item() else {
+        let text = if app.level().is_some_and(|l| l.loading) {
+            "Loading…"
+        } else {
+            "Nothing selected"
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::new().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    };
+    let lines = details_lines(item);
+    let max_scroll = wrapped_height(&lines, inner.width).saturating_sub(inner.height as usize);
+    app.details_scroll = app.details_scroll.min(max_scroll as u16);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.details_scroll, 0)),
+        inner,
+    );
+}
+
+/// The label of an action-bar button for the current item; always shows the shortcut.
+pub fn button_label(button: Button, item: Option<&BaseItem>) -> &'static str {
+    let data = item.and_then(|i| i.user_data.as_ref());
+    match button {
+        Button::Play => "[▶ Play (p)]",
+        Button::MarkPlayed if data.is_some_and(|d| d.played) => "[✓ Mark unplayed (w)]",
+        Button::MarkPlayed => "[✓ Mark played (w)]",
+        Button::Favorite if data.is_some_and(|d| d.is_favorite) => "[★ Unfavorite (f)]",
+        Button::Favorite => "[★ Favorite (f)]",
+    }
+}
+
+fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = matches!(app.focus, Focus::Button(_)) && !app.show_help;
+    let block = pane_block("Actions".into(), focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let item = app.selected_item().cloned();
+    let mut x = inner.x;
+    let right = inner.x + inner.width;
+    for button in Button::ALL {
+        let label = button_label(button, item.as_ref());
+        let width = (Span::raw(label).width() as u16).min(right.saturating_sub(x));
+        if width == 0 {
+            break;
+        }
+        let style = if app.is_focused(button) && !app.show_help {
+            Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else if item.is_none() {
+            Style::new().fg(Color::DarkGray)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        let rect = Rect::new(x, inner.y, width, 1);
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        app.hits.push(rect, Target::Button(button));
+        x = x.saturating_add(width + 2);
+        if x >= right {
+            break;
+        }
+    }
+}
+
+fn render_status(frame: &mut Frame, app: &App, area: Rect) {
+    let level = app.level();
+    let mut right = String::new();
+    if let Some(level) = level.filter(|l| !l.items.is_empty()) {
+        let total = level.total.map_or(String::from("?"), |t| t.to_string());
+        right.push_str(&format!("{}/{total}  ", level.selected + 1));
+    }
+    right.push_str("? help  q quit ");
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right.len() as u16)])
+            .areas(area);
+
+    let (text, style) = match (&app.status, level) {
+        (Some(s), _) => (
+            s.text.clone(),
+            match s.kind {
+                StatusKind::Error => Style::new().fg(Color::White).bg(Color::Red),
+                StatusKind::Info => Style::new().fg(ACCENT),
+            },
+        ),
+        (None, Some(l)) if l.loading => ("Loading…".into(), Style::new().fg(Color::Gray)),
+        _ => (String::new(), Style::new()),
+    };
+    frame.render_widget(Paragraph::new(format!(" {text}")).style(style), left_area);
+    frame.render_widget(
+        Paragraph::new(right).style(Style::new().fg(Color::Gray)),
+        right_area,
+    );
+}
+
+fn render_help(frame: &mut Frame, app: &mut App) {
+    let screen = frame.area();
+    let key_width = BINDINGS
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = BINDINGS
+        .iter()
+        .map(|(keys, what)| {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {keys:<key_width$}  "),
+                    Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(*what),
+            ])
+        })
+        .collect();
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " Buttons can be clicked; each shows its key.",
+        Style::new().fg(Color::Gray),
+    ));
+    let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4).min(screen.width);
+    let height = (lines.len() as u16 + 2).min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(Style::new().fg(ACCENT))
+        .title(" Help: Esc or ? to close ");
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    // The overlay is modal: it catches every click (a click closes it).
+    app.hits.push(screen, Target::Help);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::action::Action;
+    use crate::tui::app::tests::{deliver, fixture, started};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn movies_app() -> App {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        deliver(&mut app, fx, fixture("movies"));
+        app
+    }
+
+    #[test]
+    fn renders_shell_list_details_and_buttons() {
+        let mut app = movies_app();
+        app.handle_action(Action::Down); // Paprika: unplayed, not favorite
+        let screen = draw(&mut app, 110, 24);
+        assert!(screen.contains("jellyfin-tui"), "{screen}");
+        assert!(screen.contains("alice @ http://jf.lan:8096"), "{screen}");
+        assert!(screen.contains("Libraries › Movies"), "{screen}");
+        assert!(screen.contains("The Matrix"), "{screen}");
+        assert!(screen.contains("Trilogy"), "{screen}");
+        assert!(screen.contains("2006"), "{screen}");
+        assert!(screen.contains("1h 31m"), "{screen}");
+        assert!(screen.contains("★ 7.7"), "{screen}");
+        assert!(screen.contains("Resume at 20:00"), "{screen}");
+        assert!(screen.contains("A research psychologist"), "{screen}");
+        assert!(screen.contains("[▶ Play (p)]"), "{screen}");
+        assert!(screen.contains("[✓ Mark played (w)]"), "{screen}");
+        assert!(screen.contains("[★ Favorite (f)]"), "{screen}");
+        assert!(screen.contains("2/3"), "{screen}");
+        assert!(screen.contains("? help"), "{screen}");
+    }
+
+    #[test]
+    fn button_labels_follow_item_state() {
+        let mut app = movies_app(); // The Matrix: played, favorite
+        let screen = draw(&mut app, 110, 24);
+        assert!(screen.contains("[✓ Mark unplayed (w)]"), "{screen}");
+        assert!(screen.contains("[★ Unfavorite (f)]"), "{screen}");
+        assert!(screen.contains("✓ Played"), "{screen}");
+    }
+
+    #[test]
+    fn render_records_hit_regions_for_rows_and_buttons() {
+        let mut app = movies_app();
+        draw(&mut app, 110, 24);
+        let row = app.hits.rect_of(Target::ListRow(2)).unwrap();
+        assert_eq!(app.hits.at(row.x + 1, row.y), Some(Target::ListRow(2)));
+        for button in Button::ALL {
+            let rect = app.hits.rect_of(Target::Button(button)).unwrap();
+            assert_eq!(app.hits.at(rect.x, rect.y), Some(Target::Button(button)));
+            assert_eq!(
+                rect.width as usize,
+                Span::raw(button_label(button, app.selected_item())).width()
+            );
+        }
+        // the list border belongs to the list pane, not to a row
+        assert_eq!(app.hits.at(0, 1), Some(Target::List));
+    }
+
+    #[test]
+    fn focus_indicator_moves_to_buttons() {
+        let mut app = movies_app();
+        let screen = draw(&mut app, 110, 24);
+        assert!(screen.contains("▶ Movies"), "{screen}");
+        app.handle_action(Action::FocusNext);
+        let screen = draw(&mut app, 110, 24);
+        assert!(!screen.contains("▶ Movies"), "{screen}");
+        assert!(screen.contains("▶ Actions"), "{screen}");
+        let terminal_buffer_style = {
+            let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let rect = app.hits.rect_of(Target::Button(Button::Play)).unwrap();
+            terminal.backend().buffer()[(rect.x, rect.y)].style()
+        };
+        assert_eq!(terminal_buffer_style.bg, Some(ACCENT));
+    }
+
+    #[test]
+    fn help_overlay_lists_bindings_and_captures_clicks() {
+        let mut app = movies_app();
+        app.handle_action(Action::Help);
+        let screen = draw(&mut app, 110, 30);
+        assert!(screen.contains("Help"), "{screen}");
+        assert!(screen.contains("Tab / Shift+Tab"), "{screen}");
+        assert!(screen.contains("toggle this help"), "{screen}");
+        assert_eq!(app.hits.at(1, 3), Some(Target::Help));
+    }
+
+    #[test]
+    fn loading_error_and_tiny_terminals_render() {
+        let mut app = App::new("http://x", "bob");
+        let _ = app.start();
+        let screen = draw(&mut app, 80, 20);
+        assert!(screen.contains("Loading…"), "{screen}");
+        // never panics on tiny sizes, help included
+        app.handle_action(Action::Help);
+        for (w, h) in [(1, 1), (10, 3), (20, 5)] {
+            draw(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn list_scrolls_to_keep_selection_visible() {
+        assert_eq!(scroll_offset(0, 5, 10), 0);
+        assert_eq!(scroll_offset(0, 10, 10), 1);
+        assert_eq!(scroll_offset(5, 2, 10), 2);
+        assert_eq!(scroll_offset(3, 0, 0), 0);
+    }
+
+    #[test]
+    fn formats_runtime_and_position() {
+        assert_eq!(format_runtime(81_600_000_000), "2h 16m");
+        assert_eq!(format_runtime(26_400_000_000), "44m");
+        assert_eq!(format_position(12_000_000_000), "20:00");
+        assert_eq!(format_position(372_300_000_000), "10:20:30");
+    }
+}

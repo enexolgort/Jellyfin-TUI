@@ -1,0 +1,138 @@
+//! The interactive terminal interface (v0.2.0: browse).
+//!
+//! - `action` — the `Action` enum every input is translated into
+//! - `input` — key → Action and mouse → Action (via [`hit`])
+//! - `hit` — reusable hit-testing and double-click detection
+//! - `app` — state and transitions (`App::handle_action`), no I/O
+//! - `ui` — rendering
+//! - `terminal` — raw mode / alternate screen / mouse capture, restored on exit and panic
+//!
+//! Network calls run as tokio tasks and report back over a channel, so rendering
+//! never waits for the server.
+
+pub mod action;
+pub mod app;
+pub mod hit;
+pub mod input;
+pub mod terminal;
+pub mod ui;
+
+use crate::api::Client;
+use crate::api::models::{BaseItem, ItemsResult};
+use crate::config::{Config, Session};
+use anyhow::Result;
+use app::{App, AppEvent, Effect, Source};
+use futures_util::StreamExt;
+use hit::{ClickTracker, DOUBLE_CLICK};
+use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+/// Run the TUI until the user quits.
+pub async fn run(config: &Config, session: &Session, client: Client) -> Result<()> {
+    let mut app = App::new(session.server_url.clone(), session.user_name.clone());
+    let mut guard = terminal::TerminalGuard::new(config.mouse)?;
+    let result = event_loop(&mut guard.terminal, &mut app, client, &session.user_id).await;
+    drop(guard);
+    result
+}
+
+async fn event_loop(
+    terminal: &mut terminal::Term,
+    app: &mut App,
+    client: Client,
+    user_id: &str,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut events = EventStream::new();
+    let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+
+    let effects = app.start();
+    run_effects(effects, &client, user_id, &tx);
+    let mut redraw = true;
+    loop {
+        if redraw {
+            terminal.draw(|frame| ui::render(frame, app))?;
+        }
+        if app.should_quit {
+            return Ok(());
+        }
+        redraw = true;
+        let effects = tokio::select! {
+            event = events.next() => match event {
+                Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                    input::key_to_action(key).map(|a| app.handle_action(a)).unwrap_or_default()
+                }
+                Some(Ok(Event::Mouse(mouse))) => {
+                    if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
+                        redraw = false;
+                    }
+                    input::mouse_to_action(mouse, &app.hits, &mut clicks, Instant::now())
+                        .map(|a| app.handle_action(a))
+                        .unwrap_or_default()
+                }
+                Some(Ok(_)) => Vec::new(), // resize, focus, paste: just redraw
+                Some(Err(e)) => return Err(e.into()),
+                None => return Ok(()),
+            },
+            Some(event) = rx.recv() => app.handle_event(event),
+        };
+        run_effects(effects, &client, user_id, &tx);
+    }
+}
+
+/// Spawn a task per effect; each sends its result back over `tx`.
+fn run_effects(
+    effects: Vec<Effect>,
+    client: &Client,
+    user_id: &str,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Fetch {
+                level_id,
+                source,
+                start_index,
+                limit,
+            } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = fetch(&client, &user_id, &source, start_index, limit)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    // the receiver is gone only when the TUI has exited
+                    let _ = tx.send(AppEvent::Page {
+                        level_id,
+                        start_index,
+                        result,
+                    });
+                });
+            }
+        }
+    }
+}
+
+async fn fetch(
+    client: &Client,
+    user_id: &str,
+    source: &Source,
+    start_index: u32,
+    limit: u32,
+) -> Result<ItemsResult<BaseItem>> {
+    match source {
+        Source::Views => client.user_views(user_id).await,
+        Source::Children { parent_id } => {
+            client.items(user_id, parent_id, start_index, limit).await
+        }
+        Source::Seasons { series_id } => client.seasons(user_id, series_id).await,
+        Source::Episodes {
+            series_id,
+            season_id,
+        } => {
+            client
+                .episodes(user_id, series_id, Some(season_id), start_index, limit)
+                .await
+        }
+    }
+}

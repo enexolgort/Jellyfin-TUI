@@ -1,0 +1,311 @@
+//! Translate terminal input (keys, mouse) into [`Action`]s.
+
+use super::action::{Action, Button, Pane};
+use super::hit::{ClickTracker, HitMap};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::time::Instant;
+
+/// Clickable elements recorded by the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// The list pane as a whole (border, empty space).
+    List,
+    /// A list row, by item index.
+    ListRow(usize),
+    /// The details pane (text area).
+    Details,
+    /// An action-bar button.
+    Button(Button),
+    /// The help overlay (covers the whole screen while shown).
+    Help,
+}
+
+impl Target {
+    fn pane(self) -> Option<Pane> {
+        match self {
+            Target::List | Target::ListRow(_) => Some(Pane::List),
+            Target::Details | Target::Button(_) => Some(Pane::Details),
+            Target::Help => None,
+        }
+    }
+}
+
+/// Every key binding, as shown in the help overlay. Keep in sync with [`key_to_action`]
+/// (a test checks that each listed key maps to an action).
+pub const BINDINGS: &[(&str, &str)] = &[
+    ("↑ / k", "move up"),
+    ("↓ / j", "move down"),
+    ("PgUp / PgDn", "page up / down"),
+    ("g / Home", "first item"),
+    ("G / End", "last item"),
+    ("Enter / → / l", "open (Enter/Space press a focused button)"),
+    ("Backspace / Esc / ← / h", "back (Esc closes help first)"),
+    ("Tab / Shift+Tab", "cycle focus: list, buttons"),
+    ("p", "play"),
+    ("w", "mark played / unplayed"),
+    ("f", "favorite / unfavorite"),
+    ("r", "reload list"),
+    ("?", "toggle this help"),
+    ("q / Ctrl+C", "quit"),
+    ("mouse", "click selects, double-click opens, wheel scrolls"),
+];
+
+/// Map a key press to an action. Shift is ignored for characters (`G`, `?`).
+pub fn key_to_action(key: KeyEvent) -> Option<Action> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if let KeyCode::Char(c) = key.code {
+        if ctrl {
+            return matches!(c, 'c' | 'C').then_some(Action::Quit);
+        }
+        if alt {
+            return None;
+        }
+        return match c {
+            'k' => Some(Action::Up),
+            'j' => Some(Action::Down),
+            'g' => Some(Action::Home),
+            'G' => Some(Action::End),
+            'l' => Some(Action::Open),
+            'h' => Some(Action::Back),
+            ' ' => Some(Action::Activate),
+            'p' => Some(Action::Play),
+            'w' => Some(Action::TogglePlayed),
+            'f' => Some(Action::ToggleFavorite),
+            'r' => Some(Action::Refresh),
+            '?' => Some(Action::Help),
+            'q' => Some(Action::Quit),
+            _ => None,
+        };
+    }
+    Some(match key.code {
+        KeyCode::Up => Action::Up,
+        KeyCode::Down => Action::Down,
+        KeyCode::PageUp => Action::PageUp,
+        KeyCode::PageDown => Action::PageDown,
+        KeyCode::Home => Action::Home,
+        KeyCode::End => Action::End,
+        KeyCode::Enter => Action::Activate,
+        KeyCode::Right => Action::Open,
+        KeyCode::Left | KeyCode::Backspace | KeyCode::Esc => Action::Back,
+        KeyCode::Tab => Action::FocusNext,
+        KeyCode::BackTab => Action::FocusPrev,
+        KeyCode::F(1) => Action::Help,
+        KeyCode::F(5) => Action::Refresh,
+        _ => return None,
+    })
+}
+
+/// Map a mouse event to an action using the hit map of the last render.
+pub fn mouse_to_action(
+    event: MouseEvent,
+    hits: &HitMap<Target>,
+    clicks: &mut ClickTracker<Target>,
+    now: Instant,
+) -> Option<Action> {
+    let target = hits.at(event.column, event.row);
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let target = target?;
+            let double = clicks.click(target, now);
+            Some(match target {
+                Target::ListRow(i) if double => Action::OpenRow(i),
+                Target::ListRow(i) => Action::Select(i),
+                Target::List => Action::FocusList,
+                Target::Button(b) => Action::Press(b),
+                Target::Help => Action::Back,
+                Target::Details => return None,
+            })
+        }
+        MouseEventKind::ScrollUp => target?.pane().map(Action::ScrollUp),
+        MouseEventKind::ScrollDown => target?.pane().map(Action::ScrollDown),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::hit::DOUBLE_CLICK;
+    use ratatui::layout::Rect;
+    use std::time::Duration;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn keys_map_to_actions() {
+        let cases = [
+            (key(KeyCode::Char('j')), Action::Down),
+            (key(KeyCode::Down), Action::Down),
+            (key(KeyCode::Char('k')), Action::Up),
+            (key(KeyCode::Up), Action::Up),
+            (key(KeyCode::Enter), Action::Activate),
+            (key(KeyCode::Char(' ')), Action::Activate),
+            (key(KeyCode::Backspace), Action::Back),
+            (key(KeyCode::Esc), Action::Back),
+            (key(KeyCode::Tab), Action::FocusNext),
+            (
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                Action::FocusPrev,
+            ),
+            (key(KeyCode::Char('g')), Action::Home),
+            (
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                Action::End,
+            ),
+            (key(KeyCode::PageDown), Action::PageDown),
+            (key(KeyCode::PageUp), Action::PageUp),
+            (key(KeyCode::Char('p')), Action::Play),
+            (key(KeyCode::Char('w')), Action::TogglePlayed),
+            (key(KeyCode::Char('f')), Action::ToggleFavorite),
+            (
+                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+                Action::Help,
+            ),
+            (key(KeyCode::Char('q')), Action::Quit),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                Action::Quit,
+            ),
+        ];
+        for (k, expected) in cases {
+            assert_eq!(key_to_action(k), Some(expected), "{k:?}");
+        }
+        assert_eq!(key_to_action(key(KeyCode::Char('x'))), None);
+        assert_eq!(
+            key_to_action(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            None
+        );
+    }
+
+    #[test]
+    fn help_lists_single_character_keys_that_work() {
+        for (keys, _) in BINDINGS {
+            for k in keys.split(" / ") {
+                let mut chars = k.chars();
+                if let (Some(c), None) = (chars.next(), chars.next())
+                    && c.is_ascii_graphic()
+                {
+                    assert!(key_to_action(key(KeyCode::Char(c))).is_some(), "{c}");
+                }
+            }
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn sample_hits() -> HitMap<Target> {
+        let mut hits = HitMap::default();
+        hits.push(Rect::new(0, 1, 30, 20), Target::List);
+        hits.push(Rect::new(1, 2, 28, 1), Target::ListRow(0));
+        hits.push(Rect::new(1, 3, 28, 1), Target::ListRow(1));
+        hits.push(Rect::new(30, 1, 50, 16), Target::Details);
+        hits.push(Rect::new(31, 18, 12, 1), Target::Button(Button::Play));
+        hits
+    }
+
+    #[test]
+    fn mouse_clicks_map_to_actions() {
+        let hits = sample_hits();
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        let t0 = Instant::now();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        assert_eq!(
+            mouse_to_action(mouse(left, 5, 3), &hits, &mut clicks, at(0)),
+            Some(Action::Select(1))
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 10, 3), &hits, &mut clicks, at(200)),
+            Some(Action::OpenRow(1))
+        );
+        // different rows never form a double-click
+        assert_eq!(
+            mouse_to_action(mouse(left, 5, 2), &hits, &mut clicks, at(1000)),
+            Some(Action::Select(0))
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 5, 3), &hits, &mut clicks, at(1100)),
+            Some(Action::Select(1))
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 32, 18), &hits, &mut clicks, at(2000)),
+            Some(Action::Press(Button::Play))
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 5, 15), &hits, &mut clicks, at(3000)),
+            Some(Action::FocusList)
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 40, 5), &hits, &mut clicks, at(4000)),
+            None
+        );
+        assert_eq!(
+            mouse_to_action(mouse(left, 200, 200), &hits, &mut clicks, at(5000)),
+            None
+        );
+        let right = MouseEventKind::Down(MouseButton::Right);
+        assert_eq!(
+            mouse_to_action(mouse(right, 5, 3), &hits, &mut clicks, at(6000)),
+            None
+        );
+    }
+
+    #[test]
+    fn scroll_wheel_targets_pane_under_pointer() {
+        let hits = sample_hits();
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        let now = Instant::now();
+        assert_eq!(
+            mouse_to_action(
+                mouse(MouseEventKind::ScrollDown, 5, 3),
+                &hits,
+                &mut clicks,
+                now
+            ),
+            Some(Action::ScrollDown(Pane::List))
+        );
+        assert_eq!(
+            mouse_to_action(
+                mouse(MouseEventKind::ScrollUp, 40, 5),
+                &hits,
+                &mut clicks,
+                now
+            ),
+            Some(Action::ScrollUp(Pane::Details))
+        );
+        assert_eq!(
+            mouse_to_action(
+                mouse(MouseEventKind::ScrollUp, 200, 5),
+                &hits,
+                &mut clicks,
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn click_on_help_overlay_closes_it() {
+        let mut hits = sample_hits();
+        hits.push(Rect::new(0, 0, 100, 30), Target::Help);
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(
+            mouse_to_action(mouse(left, 5, 3), &hits, &mut clicks, Instant::now()),
+            Some(Action::Back)
+        );
+    }
+}

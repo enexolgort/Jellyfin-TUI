@@ -1,0 +1,5 @@
+{"Items":[
+{"Name":"The Matrix","ServerId":"f1","Id":"mv1","Type":"Movie","IsFolder":false,"MediaType":"Video","Overview":"A hacker learns the truth about his reality.","ProductionYear":1999,"RunTimeTicks":81600000000,"CommunityRating":8.2,"OfficialRating":"R","PrimaryImageAspectRatio":0.68,"UserData":{"PlaybackPositionTicks":0,"PlayCount":1,"IsFavorite":true,"Played":true,"Key":"603"}},
+{"Name":"Paprika","ServerId":"f1","Id":"mv2","Type":"Movie","IsFolder":false,"MediaType":"Video","Overview":"A research psychologist enters dreams.","ProductionYear":2006,"RunTimeTicks":54600000000,"CommunityRating":7.7,"OfficialRating":"R","UserData":{"PlaybackPositionTicks":12000000000,"PlayCount":0,"IsFavorite":false,"Played":false,"PlayedPercentage":21.9,"Key":"4977"}},
+{"Name":"Trilogy","ServerId":"f1","Id":"bx1","Type":"BoxSet","IsFolder":true,"ChildCount":3,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":false,"UnplayedItemCount":2}}
+],"TotalRecordCount":3,"StartIndex":0}

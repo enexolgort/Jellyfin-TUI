@@ -1,0 +1,4 @@
+{"Items":[
+{"Name":"Season 1","ServerId":"f1","Id":"se1","Type":"Season","IsFolder":true,"IndexNumber":1,"SeriesId":"sr1","SeriesName":"Example Show","ChildCount":2,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":false,"UnplayedItemCount":1}},
+{"Name":"Season 2","ServerId":"f1","Id":"se2","Type":"Season","IsFolder":true,"IndexNumber":2,"SeriesId":"sr1","SeriesName":"Example Show","ChildCount":8,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":false,"UnplayedItemCount":8}}
+],"TotalRecordCount":2,"StartIndex":0}

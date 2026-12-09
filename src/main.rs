@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod tui;
 
 use anyhow::{Context, Result, bail};
 use api::Client;
@@ -58,13 +59,18 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Logout) => logout(&paths, &config).await,
         Some(Command::Status) => status(&paths, &config).await,
         Some(Command::Libraries) => libraries(&paths, &config).await,
-        None => {
-            println!("The interactive interface arrives in v0.2.0. For now, try:");
-            println!("  jellyfin-tui login       log in to a server");
-            println!("  jellyfin-tui libraries   list your libraries");
-            println!("  jellyfin-tui --help      all commands");
-            Ok(())
-        }
+        None => match Session::load(&paths)? {
+            Some(_) => {
+                let (session, client) = session_client(&paths, &config)?;
+                tui::run(&config, &session, client).await
+            }
+            None => {
+                println!("Not logged in. To get started:");
+                println!("  jellyfin-tui login       log in to a server");
+                println!("  jellyfin-tui --help      all commands");
+                Ok(())
+            }
+        },
     }
 }
 

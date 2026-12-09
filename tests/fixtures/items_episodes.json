@@ -1,0 +1,4 @@
+{"Items":[
+{"Name":"Pilot","ServerId":"f1","Id":"ep1","Type":"Episode","IsFolder":false,"MediaType":"Video","IndexNumber":1,"ParentIndexNumber":1,"SeriesId":"sr1","SeriesName":"Example Show","SeasonId":"se1","Overview":"It begins.","RunTimeTicks":26400000000,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":true}},
+{"Name":"The Second One","ServerId":"f1","Id":"ep2","Type":"Episode","IsFolder":false,"MediaType":"Video","IndexNumber":2,"ParentIndexNumber":1,"SeriesId":"sr1","SeriesName":"Example Show","SeasonId":"se1","Overview":"It continues.","RunTimeTicks":25800000000,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":false}}
+],"TotalRecordCount":2,"StartIndex":0}
