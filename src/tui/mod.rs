@@ -21,7 +21,7 @@ use crate::api::Client;
 use crate::api::models::{BaseItem, ItemsResult};
 use crate::config::{Config, Session};
 use anyhow::Result;
-use app::{App, AppEvent, Effect, Source};
+use app::{App, AppEvent, Effect, Source, UserDataChange};
 use futures_util::StreamExt;
 use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
@@ -105,6 +105,25 @@ fn run_effects(
                     let _ = tx.send(AppEvent::Page {
                         level_id,
                         start_index,
+                        result,
+                    });
+                });
+            }
+            Effect::SetUserData { item_id, change } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = match change {
+                        UserDataChange::Played(on) => {
+                            client.set_played(&user_id, &item_id, on).await
+                        }
+                        UserDataChange::Favorite(on) => {
+                            client.set_favorite(&user_id, &item_id, on).await
+                        }
+                    }
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::UserData {
+                        item_id,
+                        change,
                         result,
                     });
                 });

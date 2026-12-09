@@ -5,7 +5,7 @@ use super::action::{Action, Button, Focus, Pane};
 use super::hit::HitMap;
 use super::input::Target;
 use crate::api::items::PAGE_SIZE;
-use crate::api::models::{BaseItem, ItemsResult};
+use crate::api::models::{BaseItem, ItemsResult, UserItemData};
 
 /// Start loading the next page when the selection is this close to the end.
 pub const LOAD_AHEAD: usize = 20;
@@ -134,6 +134,18 @@ pub enum Effect {
         start_index: u32,
         limit: u32,
     },
+    /// Change per-user data of an item on the server.
+    SetUserData {
+        item_id: String,
+        change: UserDataChange,
+    },
+}
+
+/// A played/favorite change requested by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDataChange {
+    Played(bool),
+    Favorite(bool),
 }
 
 /// Results coming back from background tasks.
@@ -143,6 +155,11 @@ pub enum AppEvent {
         level_id: u64,
         start_index: u32,
         result: Result<ItemsResult<BaseItem>, String>,
+    },
+    UserData {
+        item_id: String,
+        change: UserDataChange,
+        result: Result<UserItemData, String>,
     },
 }
 
@@ -273,6 +290,40 @@ impl App {
     /// Apply a result from a background task.
     pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
+            AppEvent::UserData {
+                item_id,
+                change,
+                result,
+            } => {
+                match result {
+                    Ok(data) => {
+                        let mut name = None;
+                        // the same item can appear at several levels of the stack
+                        for item in self
+                            .stack
+                            .iter_mut()
+                            .flat_map(|l| l.items.iter_mut())
+                            .filter(|i| i.id == item_id)
+                        {
+                            item.user_data = Some(data.clone());
+                            name = Some(item.name.clone());
+                        }
+                        let name = name.unwrap_or_else(|| "item".into());
+                        self.info(match change {
+                            UserDataChange::Played(true) => format!("Marked “{name}” as played"),
+                            UserDataChange::Played(false) => format!("Marked “{name}” as unplayed"),
+                            UserDataChange::Favorite(true) => {
+                                format!("Added “{name}” to favorites")
+                            }
+                            UserDataChange::Favorite(false) => {
+                                format!("Removed “{name}” from favorites")
+                            }
+                        });
+                    }
+                    Err(e) => self.error(format!("Could not update: {e}")),
+                }
+                Vec::new()
+            }
             AppEvent::Page {
                 level_id,
                 start_index,
@@ -401,25 +452,24 @@ impl App {
     }
 
     /// Mark the selected item played/unplayed.
-    /// TODO(v0.4.0): return an effect calling `/UserPlayedItems/{id}`.
     fn toggle_played(&mut self) -> Vec<Effect> {
-        if self.selected_item().is_none() {
-            self.info("Nothing selected");
-            return Vec::new();
-        }
-        self.info("Mark played is coming in v0.4.0");
-        Vec::new()
+        self.change_user_data(|data| UserDataChange::Played(!data.played))
     }
 
     /// Favorite/unfavorite the selected item.
-    /// TODO(v0.4.0): return an effect calling `/UserFavoriteItems/{id}`.
     fn toggle_favorite(&mut self) -> Vec<Effect> {
-        if self.selected_item().is_none() {
+        self.change_user_data(|data| UserDataChange::Favorite(!data.is_favorite))
+    }
+
+    fn change_user_data(&mut self, f: impl Fn(&UserItemData) -> UserDataChange) -> Vec<Effect> {
+        let Some(item) = self.selected_item() else {
             self.info("Nothing selected");
             return Vec::new();
-        }
-        self.info("Favorites are coming in v0.4.0");
-        Vec::new()
+        };
+        let change = f(&item.user_data.clone().unwrap_or_default());
+        let item_id = item.id.clone();
+        self.info("Updating…");
+        vec![Effect::SetUserData { item_id, change }]
     }
 
     // --- navigation ------------------------------------------------------------
@@ -710,9 +760,14 @@ pub mod tests {
         app.handle_action(Action::FocusPrev);
         assert_eq!(app.focus, Focus::Button(Button::Favorite));
         // Activate presses the focused button instead of opening
-        assert!(app.handle_action(Action::Activate).is_empty());
+        assert!(matches!(
+            app.handle_action(Action::Activate)[..],
+            [Effect::SetUserData {
+                change: UserDataChange::Favorite(true),
+                ..
+            }]
+        ));
         assert_eq!(app.stack.len(), 1);
-        assert!(app.status.as_ref().unwrap().text.contains("v0.4.0"));
         app.handle_action(Action::Select(0));
         assert_eq!(app.focus, Focus::List);
     }
@@ -787,5 +842,61 @@ pub mod tests {
             })
         );
         assert_eq!(Source::for_item(&movie(1), &parent), None);
+    }
+
+    #[test]
+    fn toggling_played_and_favorite_updates_the_item() {
+        let mut app = started();
+        let id = app.selected_item().unwrap().id.clone();
+
+        let effects = app.handle_action(Action::TogglePlayed);
+        assert_eq!(
+            effects,
+            vec![Effect::SetUserData {
+                item_id: id.clone(),
+                change: UserDataChange::Played(true),
+            }]
+        );
+        let data = UserItemData {
+            played: true,
+            ..Default::default()
+        };
+        app.handle_event(AppEvent::UserData {
+            item_id: id.clone(),
+            change: UserDataChange::Played(true),
+            result: Ok(data),
+        });
+        assert!(
+            app.selected_item()
+                .unwrap()
+                .user_data
+                .as_ref()
+                .unwrap()
+                .played
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("as played"));
+
+        // second press un-marks; favorite toggles independently
+        assert!(matches!(
+            app.handle_action(Action::TogglePlayed)[..],
+            [Effect::SetUserData {
+                change: UserDataChange::Played(false),
+                ..
+            }]
+        ));
+        assert!(matches!(
+            app.handle_action(Action::ToggleFavorite)[..],
+            [Effect::SetUserData {
+                change: UserDataChange::Favorite(true),
+                ..
+            }]
+        ));
+
+        app.handle_event(AppEvent::UserData {
+            item_id: id,
+            change: UserDataChange::Favorite(true),
+            result: Err("not authorized".into()),
+        });
+        assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
     }
 }
