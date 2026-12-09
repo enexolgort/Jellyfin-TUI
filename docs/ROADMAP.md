@@ -20,6 +20,10 @@ config or behaviour; patch releases are bug fixes only.
 - [ ] Sorting and filters (name, date added, played/unplayed)
 - [ ] Details pane: overview, year, runtime, rating, played state
 - [ ] Vim-style and arrow keys; configurable keybindings
+- [ ] Mouse: click to select/open, click buttons, scroll wheel in lists, double-click to play
+- [ ] Keyboard parity: every clickable element is also reachable by keyboard (see ARCHITECTURE "Input")
+- [ ] Visible focus indicator; `Tab`/`Shift+Tab` cycle focus between panes and buttons
+- [ ] Action bar on the details pane: [Play] [Resume] [Mark played] [Favorite] — clickable, with key hints
 
 ## v0.3.0 — Playback
 - [ ] `POST /Items/{id}/PlaybackInfo` to pick a media source (direct play first)

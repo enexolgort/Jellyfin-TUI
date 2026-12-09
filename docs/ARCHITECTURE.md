@@ -23,6 +23,28 @@
   run asynchronously so the UI never blocks.
 - **ui** — pure rendering of app state; no I/O.
 
+## Input: keyboard and mouse
+
+The app must be fully usable with the keyboard alone **and** clickable with the mouse.
+
+- **One action layer.** Keys and clicks are both translated into the same `Action`
+  (`Open`, `Back`, `Play`, `TogglePlayed`, `FocusNext`, …). The app only handles actions,
+  so a button and its shortcut can never diverge.
+- **Keyboard parity rule.** Nothing may exist that only the mouse can reach. Every button
+  shows its shortcut in its label, e.g. `[▶ Play (p)]`.
+- **Focus.** Exactly one focused element, always visibly highlighted. `Tab` / `Shift+Tab`
+  move focus between panes and buttons; arrows / `j` `k` move inside lists; `Enter`
+  activates; `Esc` / `Backspace` goes back; `?` shows all bindings.
+- **Mouse.** Enable terminal mouse reporting. Left click focuses and selects; clicking a
+  button or double-clicking a list row activates it; scroll wheel scrolls the pane under the
+  pointer; hover highlight is optional.
+- **Hit-testing.** Each render records the screen rectangle of every clickable element;
+  a click is mapped to the element whose rectangle contains it (frameworks like Textual do
+  this for you; with ratatui / Bubble Tea it is a small layer we write).
+- **Terminal caveats.** Mouse reporting stops the terminal's own text selection — most
+  terminals allow selection with `Shift`+drag. Provide `mouse = false` in config for
+  people who prefer it off. Mouse capture is released while `mpv` runs in the same terminal.
+
 ## Jellyfin essentials
 
 **Auth header** — sent on every request:

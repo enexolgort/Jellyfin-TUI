@@ -1,7 +1,7 @@
 # jellyfin-tui
 
 A terminal client for [Jellyfin](https://jellyfin.org): browse your libraries from the
-keyboard and play media through `mpv`, with watch progress synced back to the server.
+keyboard or mouse and play media through `mpv`, with watch progress synced back to the server.
 
 > Status: planning (pre-0.1.0). See [docs/ROADMAP.md](docs/ROADMAP.md) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -10,7 +10,7 @@ keyboard and play media through `mpv`, with watch progress synced back to the se
 
 - A Jellyfin server (10.9 or newer)
 - `mpv` on `PATH` for playback
-- A terminal with true-color support; kitty/sixel support optional (posters)
+- A terminal with true-color and mouse support (most modern terminals); kitty/sixel support optional (posters)
 
 ## Contributing
 

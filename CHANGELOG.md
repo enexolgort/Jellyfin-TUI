@@ -8,3 +8,4 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - Project plan: README, roadmap, architecture notes, changelog.
+- Input requirements: full keyboard control plus mouse support (clickable buttons, scrolling).
