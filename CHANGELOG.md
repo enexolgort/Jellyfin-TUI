@@ -6,6 +6,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Home screen: Continue Watching, Next Up, Recently Added and Favorites above
+  your libraries.
+- Search: `/` or the [/ Search] button in the header; Enter searches, Esc cancels.
+- Album covers for tracks and series posters for episodes in the details pane;
+  tracks show "Artist · Album (track n)".
+
+### Fixed
+- Autoplay from Continue Watching, search or favorites no longer jumps to an
+  episode of another show or a track of another album.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
