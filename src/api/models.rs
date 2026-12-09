@@ -81,6 +81,11 @@ pub struct BaseItem {
     pub album_artist: Option<String>,
     /// Image type (`Primary`, `Backdrop`…) → cache tag. Needs `enableImageTypes`.
     pub image_tags: Option<std::collections::HashMap<String, String>>,
+    /// Music: the album a track belongs to, and whether that album has a cover.
+    pub album_id: Option<String>,
+    pub album_primary_image_tag: Option<String>,
+    /// Episodes and seasons: whether the series has a poster.
+    pub series_primary_image_tag: Option<String>,
 }
 
 impl BaseItem {
@@ -90,6 +95,20 @@ impl BaseItem {
             .as_ref()
             .is_some_and(|tags| tags.contains_key("Primary"))
             || self.item_type.as_deref() == Some("Photo")
+    }
+
+    /// The item whose primary image represents this one: itself, else its album
+    /// (tracks rarely have their own cover), else its series (episodes, seasons).
+    pub fn image_item_id(&self) -> Option<&str> {
+        if self.has_primary_image() {
+            Some(&self.id)
+        } else if self.album_primary_image_tag.is_some() {
+            self.album_id.as_deref()
+        } else if self.series_primary_image_tag.is_some() {
+            self.series_id.as_deref()
+        } else {
+            None
+        }
     }
 }
 
@@ -146,5 +165,22 @@ mod tests {
         .unwrap();
         assert_eq!(qc.code, "123456");
         assert!(!qc.authenticated);
+    }
+
+    #[test]
+    fn image_source_falls_back_to_album_then_series() {
+        let mut item = BaseItem {
+            id: "t1".into(),
+            album_id: Some("al1".into()),
+            series_id: Some("sr1".into()),
+            ..Default::default()
+        };
+        assert_eq!(item.image_item_id(), None);
+        item.series_primary_image_tag = Some("s".into());
+        assert_eq!(item.image_item_id(), Some("sr1"));
+        item.album_primary_image_tag = Some("a".into());
+        assert_eq!(item.image_item_id(), Some("al1"));
+        item.image_tags = Some([("Primary".to_string(), "p".to_string())].into());
+        assert_eq!(item.image_item_id(), Some("t1"));
     }
 }

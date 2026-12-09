@@ -954,9 +954,15 @@ impl App {
         if !self.images.enabled() {
             return None;
         }
-        let item = self.selected_item().filter(|i| i.has_primary_image())?;
+        let item = self.selected_item()?;
+        // the viewer shows the photo itself; elsewhere a track may borrow its album cover
+        let item_id = if self.viewer {
+            item.has_primary_image().then_some(item.id.as_str())
+        } else {
+            item.image_item_id()
+        }?;
         Some(ImageKey {
-            item_id: item.id.clone(),
+            item_id: item_id.to_string(),
             size: if self.viewer {
                 ImageSize::Full
             } else {
