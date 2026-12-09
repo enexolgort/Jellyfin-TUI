@@ -58,7 +58,8 @@ API calls for Continue Watching, Next Up, Recently Added and search exist (`src/
 - [ ] Audio streaming via `/Audio/{id}/universal`
 
 ## v0.6.0 — Polish
-- [ ] Poster/thumbnail images (`/Items/{id}/Images/Primary`) via kitty / sixel / half-blocks
+- [x] Poster/thumbnail images (`/Items/{id}/Images/Primary`) via kitty / sixel / half-blocks
+- [x] Photo viewer
 - [ ] Response cache for faster startup; offline indication
 - [ ] Multiple servers / users
 - [ ] Remote control & server messages over WebSocket `/socket`
