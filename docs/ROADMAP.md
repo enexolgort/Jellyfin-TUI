@@ -15,32 +15,38 @@ config or behaviour; patch releases are bug fixes only.
 - [x] List libraries: `GET /UserViews`
 
 ## v0.2.0 — Browse
-- [ ] TUI shell: header, list pane, details pane, status bar, help overlay (`?`)
-- [ ] Navigate library → (series → season →) items; `Enter` opens, `Backspace` goes up
-- [ ] Paginated item lists: `GET /Items?ParentId=…&StartIndex=…&Limit=…`
+- [x] TUI shell: header, list pane, details pane, status bar, help overlay (`?`)
+- [x] Navigate library → (series → season →) items; `Enter` opens, `Backspace` goes up
+- [x] Paginated item lists: `GET /Items?ParentId=…&StartIndex=…&Limit=…`
 - [ ] Sorting and filters (name, date added, played/unplayed)
-- [ ] Details pane: overview, year, runtime, rating, played state
-- [ ] Vim-style and arrow keys; configurable keybindings
-- [ ] Mouse: click to select/open, click buttons, scroll wheel in lists, double-click to play
-- [ ] Keyboard parity: every clickable element is also reachable by keyboard (see ARCHITECTURE "Input")
-- [ ] Visible focus indicator; `Tab`/`Shift+Tab` cycle focus between panes and buttons
-- [ ] Action bar on the details pane: [Play] [Resume] [Mark played] [Favorite] — clickable, with key hints
+- [x] Details pane: overview, year, runtime, rating, played state
+- [x] Vim-style and arrow keys
+- [ ] Configurable keybindings
+- [x] Mouse: click to select/open, click buttons, scroll wheel in lists, double-click to play
+- [x] Keyboard parity: every clickable element is also reachable by keyboard (see ARCHITECTURE "Input")
+- [x] Visible focus indicator; `Tab`/`Shift+Tab` cycle focus between panes and buttons
+- [x] Action bar on the details pane: [Play] [Mark played] [Favorite] — clickable, with key hints
+- [ ] Separate [Resume] / [Play from start] choice (Play currently always resumes)
 
 ## v0.3.0 — Playback
-- [ ] `POST /Items/{id}/PlaybackInfo` to pick a media source (direct play first)
-- [ ] Launch `mpv` with the stream URL and `--input-ipc-server`
-- [ ] Read position over mpv JSON IPC; report to server:
+- [x] `POST /Items/{id}/PlaybackInfo` to pick a media source (direct play first)
+- [x] Launch `mpv` with `--input-ipc-server`; the stream URL is sent over IPC, never on the command line
+- [x] Read position over mpv JSON IPC; report to server:
       `/Sessions/Playing`, `/Sessions/Playing/Progress` (every ~10 s), `/Sessions/Playing/Stopped`
-- [ ] Resume from `UserData.PlaybackPositionTicks` (`--start=`)
-- [ ] Transcoding fallback via `TranscodingUrl`, with a max-bitrate setting
+- [x] Resume from `UserData.PlaybackPositionTicks` (`--start=`)
+- [x] Transcoding fallback via `TranscodingUrl`
+- [ ] Max-bitrate setting in config
+- [ ] Pause/seek/stop controls from the TUI (mpv's own window keys work today)
 
 ## v0.4.0 — Home screen & library actions
+API calls for Continue Watching, Next Up, Recently Added and search exist (`src/api/library.rs`); the screens do not yet.
+
 - [ ] Continue Watching: `GET /UserItems/Resume`
 - [ ] Next Up: `GET /Shows/NextUp`
 - [ ] Recently Added: `GET /Items/Latest`
 - [ ] Search: `GET /Items?searchTerm=…&Recursive=true`
-- [ ] Mark played/unplayed: `POST`/`DELETE /UserPlayedItems/{id}`
-- [ ] Favorites: `POST`/`DELETE /UserFavoriteItems/{id}`
+- [x] Mark played/unplayed: `POST`/`DELETE /UserPlayedItems/{id}`
+- [x] Favorites: `POST`/`DELETE /UserFavoriteItems/{id}`
 - [ ] Autoplay next episode
 
 ## v0.5.0 — Tracks & music

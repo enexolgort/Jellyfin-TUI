@@ -6,6 +6,22 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Interactive interface: run `jellyfin-tui` with no arguments. Browse libraries,
+  series, seasons and episodes with the keyboard (arrows / j k, Enter, Esc, Tab,
+  `?` help) or the mouse (click, double-click, buttons, scroll wheel).
+- Playback in mpv: Enter, `p`, the Play button or a double-click plays the item,
+  resuming where you left off. Progress is reported to the server, so resume and
+  watched state stay in sync with other Jellyfin apps. Shown in the status bar.
+- Mark played (`w`) and Favorite (`f`) buttons.
+- `jellyfin-tui play <item-id>` command.
+- API support for Continue Watching, Next Up, Recently Added and search (screens to follow).
+- `mouse = false` config option to turn mouse support off.
+
+### Security
+- The stream URL (which contains the access token) is passed to mpv over its
+  private IPC socket, never on the command line where other users could read it.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
