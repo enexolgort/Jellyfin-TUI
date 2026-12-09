@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 - Interactive interface: run `jellyfin-tui` with no arguments. Browse libraries,
   series, seasons and episodes with the keyboard (arrows / j k, Enter, Esc, Tab,
