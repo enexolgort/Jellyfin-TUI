@@ -1,0 +1,21 @@
+# jellyfin-tui
+
+A terminal client for [Jellyfin](https://jellyfin.org): browse your libraries from the
+keyboard and play media through `mpv`, with watch progress synced back to the server.
+
+> Status: planning (pre-0.1.0). See [docs/ROADMAP.md](docs/ROADMAP.md) and
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Requirements (planned)
+
+- A Jellyfin server (10.9 or newer)
+- `mpv` on `PATH` for playback
+- A terminal with true-color support; kitty/sixel support optional (posters)
+
+## Contributing
+
+- Versioning follows [Semantic Versioning](https://semver.org); releases are git tags `vX.Y.Z`.
+- Commits follow [Conventional Commits](https://www.conventionalcommits.org)
+  (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
+- Every user-visible change gets a line in [CHANGELOG.md](CHANGELOG.md) under `Unreleased`.
+- Work happens on short-lived branches (`feat/login`, `fix/resume-offset`) merged into `main`.
