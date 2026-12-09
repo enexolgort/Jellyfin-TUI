@@ -26,7 +26,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Keyboard parity: every clickable element is also reachable by keyboard (see ARCHITECTURE "Input")
 - [x] Visible focus indicator; `Tab`/`Shift+Tab` cycle focus between panes and buttons
 - [x] Action bar on the details pane: [Play] [Mark played] [Favorite] — clickable, with key hints
-- [ ] Separate [Resume] / [Play from start] choice (Play currently always resumes)
+- [x] Separate [Resume] / [Play from start] choice
 
 ## v0.3.0 — Playback
 - [x] `POST /Items/{id}/PlaybackInfo` to pick a media source (direct play first)
@@ -51,7 +51,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Choose audio and subtitle streams (from `MediaStreams`), pass to mpv
 - [x] External subtitles: `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
 - [x] Music: artists → albums → tracks, play queue, in-terminal playback (no window)
-- [ ] Shuffle / repeat
+- [x] Shuffle / repeat
 - [ ] Gapless music (one mpv playlist instead of one mpv per track)
 - [ ] Audio streaming via `/Audio/{id}/universal`
 
