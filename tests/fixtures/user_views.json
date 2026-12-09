@@ -1,0 +1,1 @@
+{"Items":[{"Name":"Movies","ServerId":"f1","Id":"m1","Type":"CollectionFolder","CollectionType":"movies","IsFolder":true},{"Name":"Shows","ServerId":"f1","Id":"t1","Type":"CollectionFolder","CollectionType":"tvshows","IsFolder":true}],"TotalRecordCount":2,"StartIndex":0}

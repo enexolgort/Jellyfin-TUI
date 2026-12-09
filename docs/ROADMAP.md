@@ -4,14 +4,15 @@ Each milestone is a minor release. While below 1.0.0, a minor bump may break
 config or behaviour; patch releases are bug fixes only.
 
 ## v0.1.0 — Connect & authenticate
-- [ ] Config file at `$XDG_CONFIG_HOME/jellyfin-tui/config.toml` (server URL, username)
-- [ ] Stable `DeviceId` (UUID generated once, stored in config)
-- [ ] `GET /System/Info/Public` to validate the server URL and read its version
-- [ ] Login with username/password: `POST /Users/AuthenticateByName`
-- [ ] Login with Quick Connect: `/QuickConnect/Initiate` → poll `/QuickConnect/Connect` → `/Users/AuthenticateWithQuickConnect`
-- [ ] Store the access token (OS keyring, or file with mode 0600 as fallback)
-- [ ] Logout: `POST /Sessions/Logout`
-- [ ] List libraries: `GET /UserViews`
+- [x] Config file at `$XDG_CONFIG_HOME/jellyfin-tui/config.toml` (server URL, username)
+- [x] Stable `DeviceId` (UUID generated once, stored in config)
+- [x] `GET /System/Info/Public` to validate the server URL and read its version
+- [x] Login with username/password: `POST /Users/AuthenticateByName`
+- [x] Login with Quick Connect: `/QuickConnect/Initiate` → poll `/QuickConnect/Connect` → `/Users/AuthenticateWithQuickConnect`
+- [x] Store the access token in `$XDG_DATA_HOME/jellyfin-tui/session.toml` (mode 0600)
+- [ ] OS keyring storage (moved to v0.6.0)
+- [x] Logout: `POST /Sessions/Logout`
+- [x] List libraries: `GET /UserViews`
 
 ## v0.2.0 — Browse
 - [ ] TUI shell: header, list pane, details pane, status bar, help overlay (`?`)

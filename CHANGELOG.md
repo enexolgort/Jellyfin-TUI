@@ -7,5 +7,9 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `jellyfin-tui login`: log in with username/password or Quick Connect (`-q`).
+- `jellyfin-tui logout`, `status` and `libraries` commands.
+- Config file (`~/.config/jellyfin-tui/config.toml`) with a stable device id.
+- Session token saved to `~/.local/share/jellyfin-tui/session.toml`, readable only by you.
 - Project plan: README, roadmap, architecture notes, changelog.
 - Input requirements: full keyboard control plus mouse support (clickable buttons, scrolling).
