@@ -350,7 +350,6 @@ pub async fn run_playback(
     // `--start` works for direct play and for HLS transcodes alike: the HLS
     // playlist covers the whole item, so mpv seeks within it.
     let spec = LaunchSpec {
-        url: stream.url.expose(),
         title,
         start_seconds: resume_ticks.map(ticks_to_seconds),
     };
@@ -365,6 +364,12 @@ pub async fn run_playback(
         let _ = events.send(PlaybackEvent::Warning(format!(
             "could not observe mpv properties: {e:#}"
         )));
+    }
+    // Only now open the file, so no event from the start of playback is missed.
+    if let Err(e) = ipc.load_file(stream.url.expose()).await {
+        let _ = ipc.quit().await;
+        process.finish(Duration::from_secs(2)).await;
+        return Err(e.context("mpv could not open the stream"));
     }
 
     let mut ticker = tokio::time::interval_at(

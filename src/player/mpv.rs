@@ -36,10 +36,10 @@ impl Default for PlayerOptions {
     }
 }
 
-/// What to open in mpv.
+/// How to start mpv. The URL is not part of it: it is sent afterwards over
+/// IPC with [`MpvIpc::load_file`](super::ipc::MpvIpc::load_file), so the token
+/// never appears on mpv's command line.
 pub struct LaunchSpec<'a> {
-    /// Secret: contains the token.
-    pub url: &'a str,
     pub title: &'a str,
     /// Resume position in seconds.
     pub start_seconds: Option<f64>,
@@ -109,13 +109,13 @@ impl Drop for MpvProcess {
     }
 }
 
-/// Arguments for mpv. The URL comes last, after `--`.
+/// Arguments for mpv. No URL: mpv starts idle and gets the file over IPC.
 pub fn mpv_args(options: &PlayerOptions, spec: &LaunchSpec<'_>, socket: &Path) -> Vec<String> {
     let mut args = vec![
         format!("--input-ipc-server={}", socket.display()),
         format!("--force-media-title={}", spec.title),
-        // Exit when the file ends so we see the end of playback.
-        "--idle=no".to_string(),
+        // Wait for the file over IPC, then exit when it ends so we see the end of playback.
+        "--idle=once".to_string(),
         "--keep-open=no".to_string(),
     ];
     if !options.terminal {
@@ -125,8 +125,6 @@ pub fn mpv_args(options: &PlayerOptions, spec: &LaunchSpec<'_>, socket: &Path) -
         args.push(format!("--start={start:.3}"));
     }
     args.extend(options.extra_args.iter().cloned());
-    args.push("--".to_string());
-    args.push(spec.url.to_string());
     args
 }
 
@@ -161,7 +159,6 @@ mod tests {
     #[test]
     fn builds_arguments() {
         let spec = LaunchSpec {
-            url: "http://h/Videos/1/stream?api_key=t",
             title: "Show - S01E02 - Pilot",
             start_seconds: Some(90.5),
         };
@@ -174,10 +171,13 @@ mod tests {
         assert_eq!(args[1], "--force-media-title=Show - S01E02 - Pilot");
         assert!(args.contains(&"--no-terminal".to_string()));
         assert!(args.contains(&"--start=90.500".to_string()));
-        let n = args.len();
-        assert_eq!(args[n - 3], "--fs");
-        assert_eq!(args[n - 2], "--");
-        assert_eq!(args[n - 1], spec.url);
+        assert!(args.contains(&"--idle=once".to_string()));
+        assert_eq!(args.last().unwrap(), "--fs");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("api_key") || a.contains("://"))
+        );
 
         let spec = LaunchSpec {
             start_seconds: None,
@@ -209,7 +209,6 @@ mod tests {
             ..Default::default()
         };
         let spec = LaunchSpec {
-            url: "http://h/?api_key=secret",
             title: "t",
             start_seconds: None,
         };

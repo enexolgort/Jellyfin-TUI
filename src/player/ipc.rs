@@ -146,13 +146,32 @@ pub enum SeekMode {
     Absolute,
 }
 
+/// A URL that contains the access token. `Debug` never shows it.
+#[derive(Clone, PartialEq)]
+pub struct SecretUrl(pub String);
+
+impl std::fmt::Debug for SecretUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretUrl(<redacted>)")
+    }
+}
+
 /// A command we send to mpv.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MpvCommand {
-    ObserveProperty { id: u64, name: &'static str },
+    ObserveProperty {
+        id: u64,
+        name: &'static str,
+    },
+    /// Open a URL. Sent over the private socket instead of the command line,
+    /// where other local users could read the token (`ps`, `/proc/*/cmdline`).
+    LoadFile(SecretUrl),
     SetPause(bool),
     CyclePause,
-    Seek { seconds: f64, mode: SeekMode },
+    Seek {
+        seconds: f64,
+        mode: SeekMode,
+    },
     Quit,
 }
 
@@ -161,6 +180,7 @@ impl MpvCommand {
     pub fn args(&self) -> Value {
         match self {
             MpvCommand::ObserveProperty { id, name } => json!(["observe_property", id, name]),
+            MpvCommand::LoadFile(url) => json!(["loadfile", url.0, "replace"]),
             MpvCommand::SetPause(p) => json!(["set_property", "pause", p]),
             MpvCommand::CyclePause => json!(["cycle", "pause"]),
             MpvCommand::Seek { seconds, mode } => {
@@ -307,6 +327,13 @@ impl MpvIpc {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Start playing `url` (secret: contains the token).
+    pub async fn load_file(&self, url: &str) -> Result<()> {
+        self.request(MpvCommand::LoadFile(SecretUrl(url.to_string())))
+            .await
+            .map(drop)
     }
 
     pub async fn set_pause(&self, paused: bool) -> Result<()> {
@@ -546,5 +573,15 @@ mod tests {
             .unwrap();
         assert!(err.to_string().contains("IPC socket"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loadfile_is_sent_but_never_debug_printed() {
+        let cmd = MpvCommand::LoadFile(SecretUrl("http://h/v?api_key=secret".into()));
+        assert!(
+            cmd.to_line(1)
+                .contains(r#"["loadfile","http://h/v?api_key=secret","replace"]"#)
+        );
+        assert!(!format!("{cmd:?}").contains("secret"));
     }
 }
