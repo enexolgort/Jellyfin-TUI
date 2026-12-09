@@ -63,6 +63,7 @@ async fn event_loop(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut events = EventStream::new();
     let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+    let mut picker_clicks = ClickTracker::new(DOUBLE_CLICK);
 
     let mut playback: Option<ActivePlayback> = None;
     let mut effects = app.start();
@@ -81,7 +82,9 @@ async fn event_loop(
         let mut effects = tokio::select! {
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                    if app.search.is_some() {
+                    if app.tracks.is_some() {
+                        app.tracks_key(key)
+                    } else if app.search.is_some() {
                         input::text_key(key).map(|k| app.handle_text(k)).unwrap_or_default()
                     } else {
                         let action = if app.viewer {
@@ -91,6 +94,16 @@ async fn event_loop(
                         };
                         action.map(|a| app.handle_action(a)).unwrap_or_default()
                     }
+                }
+                Some(Ok(Event::Mouse(mouse))) if app.tracks.is_some() => {
+                    // the picker is modal and keeps its own hit map
+                    let double = matches!(mouse.kind, MouseEventKind::Down(_))
+                        && app
+                            .tracks
+                            .as_ref()
+                            .and_then(|d| d.picker.target_at(mouse.column, mouse.row))
+                            .is_some_and(|t| picker_clicks.click(t, Instant::now()));
+                    app.tracks_mouse(mouse, double)
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
                     if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
@@ -164,7 +177,17 @@ fn run_effects(
 ) {
     for effect in effects {
         match effect {
-            Effect::Play { item } => {
+            Effect::FetchTracks { item_id } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = client
+                        .media_streams(&user_id, &item_id)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::Tracks { item_id, result });
+                });
+            }
+            Effect::Play { item, tracks } => {
                 let mut options = PlayerOptions::default();
                 if is_audio(&item) {
                     // Music plays from the terminal: no window (not even for cover art).
@@ -172,7 +195,14 @@ fn run_effects(
                 }
                 let mut handle = player::spawn_playback(
                     client.clone(),
-                    PlayRequest::from_item(user_id, &item),
+                    match tracks {
+                        Some(t) => PlayRequest::from_item(user_id, &item).with_tracks(
+                            t.media_source_id,
+                            t.audio,
+                            t.subtitle,
+                        ),
+                        None => PlayRequest::from_item(user_id, &item),
+                    },
                     options,
                 );
                 let controls = handle.controls();

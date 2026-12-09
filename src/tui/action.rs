@@ -5,18 +5,25 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Play,
+    Tracks,
     MarkPlayed,
     Favorite,
 }
 
 impl Button {
     /// Action-bar order, which is also the `Tab` focus order after the list.
-    pub const ALL: [Button; 3] = [Button::Play, Button::MarkPlayed, Button::Favorite];
+    pub const ALL: [Button; 4] = [
+        Button::Play,
+        Button::Tracks,
+        Button::MarkPlayed,
+        Button::Favorite,
+    ];
 
     /// The action a press of this button performs (same as its shortcut key).
     pub fn action(self) -> Action {
         match self {
             Button::Play => Action::Play,
+            Button::Tracks => Action::ChooseTracks,
             Button::MarkPlayed => Action::TogglePlayed,
             Button::Favorite => Action::ToggleFavorite,
         }
@@ -153,6 +160,8 @@ pub enum Action {
     PressViewer(ViewerButton),
     /// Open the search box.
     Search,
+    /// Choose audio and subtitle tracks, then play.
+    ChooseTracks,
     /// Reload the current list.
     Refresh,
     Help,

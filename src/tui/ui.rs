@@ -45,7 +45,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let [list, right] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
     let [details, actions] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(right);
+        Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).areas(right);
 
     render_header(frame, app, header);
     render_list(frame, app, list);
@@ -57,6 +57,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_status(frame, app, status);
     if app.viewer {
         render_viewer(frame, app);
+    }
+    if let Some(dialog) = app.tracks.as_mut() {
+        dialog.picker.render(frame, frame.area());
     }
     if app.show_help {
         render_help(frame, app);
@@ -368,6 +371,7 @@ pub fn button_label(button: Button, item: Option<&BaseItem>) -> &'static str {
     let data = item.and_then(|i| i.user_data.as_ref());
     match button {
         Button::Play => "[▶ Play (p)]",
+        Button::Tracks => "[⚙ Tracks (t)]",
         Button::MarkPlayed if data.is_some_and(|d| d.played) => "[✓ Mark unplayed (w)]",
         Button::MarkPlayed => "[✓ Mark played (w)]",
         Button::Favorite if data.is_some_and(|d| d.is_favorite) => "[★ Unfavorite (f)]",
@@ -381,11 +385,17 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let item = app.selected_item().cloned();
-    let mut x = inner.x;
+    let (mut x, mut y) = (inner.x, inner.y);
     let right = inner.x + inner.width;
     for button in Button::ALL {
         let label = button_label(button, item.as_ref());
-        let width = (Span::raw(label).width() as u16).min(right.saturating_sub(x));
+        let full = Span::raw(label).width() as u16;
+        // wrap to the next line rather than cut a button off
+        if x > inner.x && x + full > right && y + 1 < inner.y + inner.height {
+            x = inner.x;
+            y += 1;
+        }
+        let width = full.min(right.saturating_sub(x));
         if width == 0 {
             break;
         }
@@ -399,13 +409,10 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Style::new().fg(Color::White)
         };
-        let rect = Rect::new(x, inner.y, width, 1);
+        let rect = Rect::new(x, y, width, 1);
         frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
         app.hits.push(rect, Target::Button(button));
         x = x.saturating_add(width + 2);
-        if x >= right {
-            break;
-        }
     }
 }
 
@@ -970,5 +977,17 @@ mod tests {
         let out = draw(&mut app, 110, 24);
         assert!(out.contains("Search: x▏"), "{out}");
         assert!(out.contains("Enter search · Esc cancel"), "{out}");
+    }
+
+    #[test]
+    fn all_action_buttons_stay_whole_on_narrow_screens() {
+        let mut app = movies_app(); // long labels: Mark unplayed, Unfavorite
+        for width in [80, 110, 160] {
+            let screen = draw(&mut app, width, 24);
+            for button in Button::ALL {
+                let label = button_label(button, app.selected_item());
+                assert!(screen.contains(label), "{width} cols: {label}\n{screen}");
+            }
+        }
     }
 }
