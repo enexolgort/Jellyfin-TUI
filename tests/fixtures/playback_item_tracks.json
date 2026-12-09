@@ -1,0 +1,32 @@
+{
+  "Name": "Example",
+  "Id": "item1",
+  "Type": "Movie",
+  "MediaType": "Video",
+  "MediaSources": [
+    {
+      "Protocol": "File",
+      "Id": "src1",
+      "Path": "/media/movies/Example (2020)/Example.mkv",
+      "Type": "Default",
+      "Container": "mkv",
+      "Name": "Example",
+      "RunTimeTicks": 72000000000,
+      "SupportsTranscoding": true,
+      "SupportsDirectStream": true,
+      "SupportsDirectPlay": true,
+      "MediaStreams": [
+        {"Codec": "hevc", "Type": "Video", "Index": 0, "IsDefault": true, "IsExternal": false, "DisplayTitle": "4K HEVC HDR"},
+        {"Codec": "ac3", "Language": "fre", "Type": "Audio", "Index": 2, "IsDefault": false, "IsForced": false, "IsExternal": false, "DisplayTitle": "Français - Dolby Digital - 5.1", "ChannelLayout": "5.1", "Channels": 6},
+        {"Codec": "eac3", "Language": "eng", "Type": "Audio", "Index": 1, "IsDefault": true, "IsForced": false, "IsExternal": false, "DisplayTitle": "English - Dolby Digital+ - 5.1 - Default", "ChannelLayout": "5.1", "Channels": 6},
+        {"Codec": "aac", "Language": "eng", "Title": "Commentary", "Type": "Audio", "Index": 3, "IsDefault": false, "IsExternal": false, "DisplayTitle": "Commentary - English - AAC - Stereo", "ChannelLayout": "stereo", "Channels": 2},
+        {"Codec": "subrip", "Language": "eng", "Type": "Subtitle", "Index": 4, "IsDefault": false, "IsForced": false, "IsExternal": false, "IsTextSubtitleStream": true, "SupportsExternalStream": true, "DisplayTitle": "English - SUBRIP"},
+        {"Codec": "ass", "Language": "fre", "Type": "Subtitle", "Index": 5, "IsDefault": false, "IsForced": true, "IsExternal": false, "IsTextSubtitleStream": true, "SupportsExternalStream": true, "DisplayTitle": "Français - ASS - Forced"},
+        {"Codec": "subrip", "Language": "ger", "Type": "Subtitle", "Index": 6, "IsDefault": false, "IsForced": false, "IsExternal": true, "IsTextSubtitleStream": true, "SupportsExternalStream": true, "DisplayTitle": "Deutsch - SUBRIP - External", "Path": "/media/movies/Example (2020)/Example.de.srt", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item1/src1/Subtitles/6/0/Stream.srt?ApiKey=fixture-secret-key"},
+        {"Codec": "mjpeg", "Type": "EmbeddedImage", "Index": 7, "IsDefault": false, "IsExternal": false}
+      ],
+      "DefaultAudioStreamIndex": 1
+    }
+  ],
+  "UserData": {"PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false}
+}
