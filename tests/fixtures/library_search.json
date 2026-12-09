@@ -1,0 +1,73 @@
+{
+  "Items": [
+    {
+      "Name": "Star Wars",
+      "ServerId": "f1e2d3c4b5a697887766554433221100",
+      "Id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "PremiereDate": "1977-05-25T00:00:00.0000000Z",
+      "OfficialRating": "PG",
+      "CommunityRating": 8.2,
+      "RunTimeTicks": 72600000000,
+      "ProductionYear": 1977,
+      "IsFolder": false,
+      "Type": "Movie",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 2,
+        "IsFavorite": true,
+        "LastPlayedDate": "2025-05-04T18:00:00.0000000Z",
+        "Played": true,
+        "Key": "11",
+        "ItemId": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+      },
+      "Overview": "Luke Skywalker joins forces with a Jedi Knight.",
+      "VideoType": "VideoFile",
+      "ImageTags": { "Primary": "5a5b5c5d" },
+      "BackdropImageTags": [],
+      "LocationType": "FileSystem",
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Star Wars: Andor",
+      "ServerId": "f1e2d3c4b5a697887766554433221100",
+      "Id": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "OfficialRating": "TV-14",
+      "ProductionYear": 2022,
+      "IsFolder": true,
+      "Type": "Series",
+      "UserData": {
+        "UnplayedItemCount": 24,
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "393189",
+        "ItemId": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+      },
+      "Overview": "The story of the burgeoning rebellion against the Empire.",
+      "ImageTags": { "Primary": "6a6b6c6d" },
+      "BackdropImageTags": [],
+      "LocationType": "FileSystem"
+    },
+    {
+      "Name": "Starsailor",
+      "ServerId": "f1e2d3c4b5a697887766554433221100",
+      "Id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "IsFolder": true,
+      "Type": "MusicArtist",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "Artist-Musicbrainz-1a2b3c",
+        "ItemId": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "LocationType": "FileSystem"
+    }
+  ],
+  "TotalRecordCount": 3,
+  "StartIndex": 0
+}

@@ -4,6 +4,8 @@ pub mod items; // browsing: item lists, seasons, episodes (TUI agent)
 pub mod library; // home screen + user actions: resume, next up, latest, search, played, favorite
 pub mod models;
 pub mod playback; // PlaybackInfo, stream URLs, progress reporting (player agent)
+#[cfg(test)]
+mod test_server;
 
 use anyhow::{Context, Result, anyhow, bail};
 use models::*;
