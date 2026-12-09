@@ -61,6 +61,31 @@ impl PlayerButton {
     }
 }
 
+/// A button of the full-screen photo viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerButton {
+    Previous,
+    Close,
+    Next,
+}
+
+impl ViewerButton {
+    pub const ALL: [ViewerButton; 3] = [
+        ViewerButton::Previous,
+        ViewerButton::Close,
+        ViewerButton::Next,
+    ];
+
+    /// The action a press of this button performs (same as its shortcut key).
+    pub fn action(self) -> Action {
+        match self {
+            ViewerButton::Previous => Action::Previous,
+            ViewerButton::Close => Action::Back,
+            ViewerButton::Next => Action::Next,
+        }
+    }
+}
+
 /// A scrollable region of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -124,6 +149,8 @@ pub enum Action {
     Previous,
     /// Focus and press a player-bar button (mouse click).
     PressPlayer(PlayerButton),
+    /// Press a photo-viewer button (mouse click).
+    PressViewer(ViewerButton),
     /// Reload the current list.
     Refresh,
     Help,

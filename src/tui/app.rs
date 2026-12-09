@@ -3,6 +3,7 @@
 
 use super::action::{Action, Button, Focus, Pane};
 use super::hit::HitMap;
+use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
 use crate::api::items::PAGE_SIZE;
 use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
@@ -167,6 +168,10 @@ pub enum Effect {
     },
     /// Load every item of `source` and play them in order (an album, a season…).
     FetchQueue { source: Source },
+    /// Wait briefly, then report [`AppEvent::ImageDue`] (debounces fast scrolling).
+    WaitImage { key: ImageKey },
+    /// Download and decode an image.
+    FetchImage { key: ImageKey },
 }
 
 /// What to do when the current playback ends because we stopped it.
@@ -182,6 +187,11 @@ enum AfterStop {
 
 /// Seconds into an item after which Previous restarts it instead of going back.
 const RESTART_THRESHOLD: f64 = 5.0;
+
+/// Photos open in the photo viewer instead of mpv.
+pub fn is_photo(item: &BaseItem) -> bool {
+    item.item_type.as_deref() == Some("Photo")
+}
 
 /// Audio plays without a window; mpv is controlled from the TUI only.
 pub fn is_audio(item: &BaseItem) -> bool {
@@ -269,6 +279,12 @@ pub enum AppEvent {
     Playback(PlaybackEvent),
     NextEpisode(Result<Option<Box<BaseItem>>, String>),
     Queue(Result<Vec<BaseItem>, String>),
+    /// The wait for an image is over; fetch it if it is still wanted.
+    ImageDue(ImageKey),
+    Image {
+        key: ImageKey,
+        result: Result<Box<image::DynamicImage>, String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +321,10 @@ pub struct App {
     pending: Option<(BaseItem, Vec<BaseItem>)>,
     /// Play the next item of the queue (or the next episode) when one ends.
     pub autoplay: bool,
+    /// Posters, covers and photos.
+    pub images: Images,
+    /// The full-screen photo viewer is open (it shows the selected item).
+    pub viewer: bool,
     /// Clickable regions from the last render.
     pub hits: HitMap<Target>,
     /// Visible list rows in the last render (for PageUp/PageDown).
@@ -329,6 +349,8 @@ impl App {
             after_stop: None,
             pending: None,
             autoplay: true,
+            images: Images::new(None),
+            viewer: false,
             hits: HitMap::default(),
             list_height: 10,
             next_id: 0,
@@ -420,6 +442,30 @@ impl App {
                     self.focus = Focus::List; // the player bar is gone
                 }
                 effects
+            }
+            AppEvent::ImageDue(key) => {
+                let waiting = matches!(self.images.get(&key), Some(ImageEntry::Waiting));
+                if waiting && self.wanted_image().as_ref() == Some(&key) {
+                    self.images.set(key.clone(), ImageEntry::Loading);
+                    vec![Effect::FetchImage { key }]
+                } else {
+                    if waiting {
+                        self.images.remove(&key); // moved on; fetch again if it comes back
+                    }
+                    Vec::new()
+                }
+            }
+            AppEvent::Image { key, result } => {
+                match result {
+                    Ok(image) => self.images.insert_image(key, *image),
+                    Err(e) => {
+                        if self.viewer && self.wanted_image().as_ref() == Some(&key) {
+                            self.error(format!("Could not load the photo: {e}"));
+                        }
+                        self.images.set(key, ImageEntry::Failed);
+                    }
+                }
+                Vec::new()
             }
             AppEvent::NextEpisode(result) => match result {
                 Ok(Some(episode)) if self.now_playing.is_none() => self.start_item(*episode),
@@ -538,6 +584,9 @@ impl App {
             }
             return Vec::new();
         }
+        if self.viewer {
+            return self.viewer_action(action);
+        }
         match action {
             Action::Quit => {
                 self.should_quit = true;
@@ -584,6 +633,7 @@ impl App {
                 self.focus = Focus::Player(b);
                 self.handle_action(b.action())
             }
+            Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
             Action::TogglePause => self.control(PlayerControl::TogglePause),
             Action::SeekBy(seconds) => self.control(PlayerControl::Seek {
                 seconds: seconds as f64,
@@ -634,11 +684,21 @@ impl App {
 
     /// Play the selected item in mpv (resuming). Items of the same kind listed after it
     /// (album tracks, episodes) are queued. Playing a container plays all of it.
+    /// Photos open in the photo viewer.
     fn play(&mut self) -> Vec<Effect> {
         let Some(item) = self.selected_item().cloned() else {
             self.info("Nothing selected");
             return Vec::new();
         };
+        if is_photo(&item) {
+            if self.images.enabled() {
+                self.viewer = true;
+                self.status = None;
+            } else {
+                self.info("Images are turned off (images = false in the config)");
+            }
+            return Vec::new();
+        }
         if is_container(&item) {
             let parent = self.level().map(|l| l.source.clone());
             let source = parent.and_then(|p| Source::for_item(&item, &p));
@@ -884,6 +944,104 @@ impl App {
         let item_id = item.id.clone();
         self.info("Updating…");
         vec![Effect::SetUserData { item_id, change }]
+    }
+
+    // --- images ----------------------------------------------------------------
+
+    /// The image the screen wants right now: the selected item's poster, or its
+    /// full-size version in the photo viewer.
+    pub fn wanted_image(&self) -> Option<ImageKey> {
+        if !self.images.enabled() {
+            return None;
+        }
+        let item = self.selected_item().filter(|i| i.has_primary_image())?;
+        Some(ImageKey {
+            item_id: item.id.clone(),
+            size: if self.viewer {
+                ImageSize::Full
+            } else {
+                ImageSize::Poster
+            },
+        })
+    }
+
+    /// Request the wanted image if it is not cached. Called after every update.
+    pub fn image_effects(&mut self) -> Vec<Effect> {
+        match self.wanted_image() {
+            Some(key) if self.images.get(&key).is_none() => {
+                self.images.set(key.clone(), ImageEntry::Waiting);
+                vec![Effect::WaitImage { key }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Keys and clicks while the photo viewer is open.
+    fn viewer_action(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::Back | Action::Quit => {
+                self.viewer = false;
+                Vec::new()
+            }
+            Action::Help => {
+                self.show_help = true;
+                Vec::new()
+            }
+            Action::PressViewer(b) => self.viewer_action(b.action()),
+            Action::Up | Action::Previous | Action::PageUp | Action::ScrollUp(_) => {
+                self.step_photo(-1)
+            }
+            Action::SeekBy(n) if n < 0 => self.step_photo(-1),
+            Action::Down
+            | Action::Next
+            | Action::Open
+            | Action::Activate
+            | Action::PageDown
+            | Action::ScrollDown(_) => self.step_photo(1),
+            Action::SeekBy(_) => self.step_photo(1),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Select the previous (`-1`) or next (`1`) photo of the list.
+    fn step_photo(&mut self, direction: isize) -> Vec<Effect> {
+        let Some(level) = self.level() else {
+            return Vec::new();
+        };
+        let (len, more) = (level.items.len(), level.has_more());
+        let mut i = level.selected as isize + direction;
+        let mut found = None;
+        while i >= 0 && (i as usize) < len {
+            if is_photo(&level.items[i as usize]) {
+                found = Some(i as usize);
+                break;
+            }
+            i += direction;
+        }
+        if let Some(i) = found {
+            return self.move_to(i);
+        }
+        if direction > 0 && more {
+            self.info("Loading more photos…");
+            return self.move_to(len.saturating_sub(1));
+        }
+        self.info(if direction > 0 {
+            "Last photo"
+        } else {
+            "First photo"
+        });
+        Vec::new()
+    }
+
+    /// `(position, count)` of the selected photo among the photos of the list.
+    pub fn photo_position(&self) -> Option<(usize, usize)> {
+        let level = self.level()?;
+        let photos = level.items.iter().filter(|i| is_photo(i)).count();
+        let before = level.items[..level.selected.min(level.items.len())]
+            .iter()
+            .filter(|i| is_photo(i))
+            .count();
+        Some((before + 1, photos))
     }
 
     // --- navigation ------------------------------------------------------------
@@ -1556,5 +1714,102 @@ pub mod tests {
         let fx = app.handle_event(AppEvent::Queue(Ok((0..4).map(track).collect())));
         assert_eq!(played_id(&fx), "t0");
         assert_eq!(app.queue.len(), 3);
+    }
+
+    fn photo(i: usize) -> BaseItem {
+        BaseItem {
+            id: format!("p{i}"),
+            name: format!("Photo {i}"),
+            item_type: Some("Photo".into()),
+            ..Default::default()
+        }
+    }
+
+    fn with_images(mut app: App) -> App {
+        app.images = Images::new(Some(ratatui_image::picker::Picker::halfblocks()));
+        app
+    }
+
+    fn key(id: &str, size: ImageSize) -> ImageKey {
+        ImageKey {
+            item_id: id.into(),
+            size,
+        }
+    }
+
+    #[test]
+    fn images_are_debounced_then_fetched_once() {
+        let mut app = with_images(showing((0..3).map(photo).collect()));
+        let p0 = key("p0", ImageSize::Poster);
+        assert_eq!(
+            app.image_effects(),
+            vec![Effect::WaitImage { key: p0.clone() }]
+        );
+        assert!(app.image_effects().is_empty(), "already waiting");
+
+        // the user moved on before the wait ended: nothing is fetched
+        app.handle_action(Action::Down);
+        assert!(app.handle_event(AppEvent::ImageDue(p0.clone())).is_empty());
+        assert!(app.images.get(&p0).is_none());
+
+        // still selected when the wait ends: fetch it
+        let p1 = key("p1", ImageSize::Poster);
+        assert_eq!(
+            app.image_effects(),
+            vec![Effect::WaitImage { key: p1.clone() }]
+        );
+        assert_eq!(
+            app.handle_event(AppEvent::ImageDue(p1.clone())),
+            vec![Effect::FetchImage { key: p1.clone() }]
+        );
+        app.handle_event(AppEvent::Image {
+            key: p1.clone(),
+            result: Ok(Box::new(image::DynamicImage::new_rgb8(2, 2))),
+        });
+        assert!(matches!(app.images.get(&p1), Some(ImageEntry::Ready(_))));
+        assert!(app.image_effects().is_empty(), "cached");
+    }
+
+    #[test]
+    fn no_images_when_turned_off_or_missing() {
+        let mut app = showing((0..2).map(photo).collect());
+        assert!(app.image_effects().is_empty(), "images off");
+        let mut app = with_images(showing((0..2).map(movie).collect()));
+        assert!(app.image_effects().is_empty(), "movie without ImageTags");
+        app.handle_action(Action::Play);
+        assert!(!app.viewer);
+    }
+
+    #[test]
+    fn photo_viewer_opens_steps_and_closes() {
+        let mut items: Vec<BaseItem> = (0..3).map(photo).collect();
+        items.insert(1, movie(9)); // non-photos are skipped
+        let mut app = with_images(showing(items));
+
+        assert!(
+            app.handle_action(Action::Play).is_empty(),
+            "photos never reach mpv"
+        );
+        assert!(app.viewer);
+        assert_eq!(app.photo_position(), Some((1, 3)));
+        assert_eq!(
+            app.image_effects(),
+            vec![Effect::WaitImage {
+                key: key("p0", ImageSize::Full)
+            }]
+        );
+
+        app.handle_action(Action::Next);
+        assert_eq!(app.selected_item().unwrap().id, "p1");
+        app.handle_action(Action::PressViewer(crate::tui::action::ViewerButton::Next));
+        assert_eq!(app.selected_item().unwrap().id, "p2");
+        app.handle_action(Action::Next);
+        assert_eq!(app.status.as_ref().unwrap().text, "Last photo");
+        app.handle_action(Action::Previous);
+        assert_eq!(app.selected_item().unwrap().id, "p1");
+
+        // q closes the viewer instead of quitting
+        app.handle_action(Action::Quit);
+        assert!(!app.viewer && !app.should_quit);
     }
 }

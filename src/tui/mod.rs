@@ -13,6 +13,7 @@
 pub mod action;
 pub mod app;
 pub mod hit;
+pub mod images;
 pub mod input;
 pub mod terminal;
 pub mod ui;
@@ -26,13 +27,26 @@ use app::{App, AppEvent, Effect, Source, UserDataChange, is_audio};
 use futures_util::StreamExt;
 use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
+use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Run the TUI until the user quits.
 pub async fn run(config: &Config, session: &Session, client: Client) -> Result<()> {
+    // Ask the terminal which image protocol it speaks before the TUI owns stdin;
+    // without an answer (e.g. inside some multiplexers), fall back to half-blocks.
+    let picker = config.images.then(|| {
+        // Terminals answer within milliseconds; don't stall startup on one that never does.
+        let options = QueryStdioOptions {
+            timeout_ms: 500,
+            ..Default::default()
+        };
+        Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
+    });
     let mut app = App::new(session.server_url.clone(), session.user_name.clone());
     app.autoplay = config.autoplay;
+    app.images = images::Images::new(picker);
     let mut guard = terminal::TerminalGuard::new(config.mouse)?;
     let result = event_loop(&mut guard.terminal, &mut app, client, &session.user_id).await;
     drop(guard);
@@ -50,7 +64,8 @@ async fn event_loop(
     let mut clicks = ClickTracker::new(DOUBLE_CLICK);
 
     let mut playback: Option<ActivePlayback> = None;
-    let effects = app.start();
+    let mut effects = app.start();
+    effects.extend(app.image_effects());
     run_effects(effects, &client, user_id, &tx, &mut playback);
     let mut redraw = true;
     loop {
@@ -62,10 +77,15 @@ async fn event_loop(
             return Ok(());
         }
         redraw = true;
-        let effects = tokio::select! {
+        let mut effects = tokio::select! {
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                    input::key_to_action(key).map(|a| app.handle_action(a)).unwrap_or_default()
+                    let action = if app.viewer {
+                        input::viewer_key_to_action(key)
+                    } else {
+                        input::key_to_action(key)
+                    };
+                    action.map(|a| app.handle_action(a)).unwrap_or_default()
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
                     if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
@@ -81,9 +101,13 @@ async fn event_loop(
             },
             Some(event) = rx.recv() => app.handle_event(event),
         };
+        effects.extend(app.image_effects());
         run_effects(effects, &client, user_id, &tx, &mut playback);
     }
 }
+
+/// Wait this long before fetching an image, in case the selection moves on.
+const IMAGE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Most items queued at once when playing a whole album, season or playlist.
 const QUEUE_LIMIT: u32 = 1000;
@@ -134,6 +158,29 @@ fn run_effects(
                 *playback = Some(ActivePlayback {
                     controls,
                     forwarder,
+                });
+            }
+            Effect::WaitImage { key } => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(IMAGE_DEBOUNCE).await;
+                    let _ = tx.send(AppEvent::ImageDue(key));
+                });
+            }
+            Effect::FetchImage { key } => {
+                let (client, tx) = (client.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let result = async {
+                        let bytes = client.primary_image(&key.item_id, key.size.max()).await?;
+                        // decoding is CPU work: keep it off the async threads
+                        let image =
+                            tokio::task::spawn_blocking(move || image::load_from_memory(&bytes))
+                                .await??;
+                        anyhow::Ok(Box::new(image))
+                    }
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::Image { key, result });
                 });
             }
             Effect::Control(control) => {
