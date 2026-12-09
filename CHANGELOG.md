@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
 ### Added
 - `jellyfin-tui login`: log in with username/password or Quick Connect (`-q`).
 - `jellyfin-tui logout`, `status` and `libraries` commands.
