@@ -66,5 +66,7 @@ config or behaviour; patch releases are bug fixes only.
 ## v1.0.0 — Stable
 - [ ] Config format frozen and documented
 - [ ] Integration tests against a containerised Jellyfin
-- [ ] Packaged releases (Linux/macOS binaries, AUR/Homebrew/Nix as feasible)
+- [x] Nix flake package (Linux, aarch64 macOS)
+- [ ] Other packages / release binaries (AUR, Homebrew…)
+- [ ] A LICENSE (none yet: needed before sharing the code or packaging it publicly)
 - [ ] Man page and `--help` complete

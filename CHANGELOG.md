@@ -10,6 +10,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Resume or start over: Play says [▶ Resume (p)] when there is a saved position,
   and [⟲ From start (P)] (or `P`) plays from the beginning.
 - Shuffle (`S`) and repeat (`R`: off → all → one) in the player bar.
+- Nix flake: `nix run` / `nix build`, a package with mpv bundled on its PATH,
+  an overlay and a dev shell (`nix develop`).
 
 ## [0.4.0] - 2026-12-09
 
