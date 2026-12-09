@@ -1,0 +1,270 @@
+//! Launching mpv. The stream URL embeds the access token, so the command line
+//! is never printed or put into error messages.
+
+use super::ipc::{MpvIpc, PlayerEvent};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+
+/// How to launch mpv.
+#[derive(Debug, Clone)]
+pub struct PlayerOptions {
+    /// The mpv executable.
+    pub program: PathBuf,
+    /// Let mpv use the terminal (stdin/stdout/stderr inherited). Needed for
+    /// audio-only playback in the terminal; the TUI must release the screen.
+    /// When false, mpv runs with `--no-terminal` and null stdio.
+    pub terminal: bool,
+    /// Extra arguments, appended after ours so they can override them
+    /// (e.g. `--no-video`, `--fs`, `--profile=…`).
+    pub extra_args: Vec<String>,
+    /// How long to wait for the IPC socket after spawning mpv.
+    pub connect_timeout: Duration,
+}
+
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self {
+            program: PathBuf::from("mpv"),
+            terminal: false,
+            extra_args: Vec::new(),
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// What to open in mpv.
+pub struct LaunchSpec<'a> {
+    /// Secret: contains the token.
+    pub url: &'a str,
+    pub title: &'a str,
+    /// Resume position in seconds.
+    pub start_seconds: Option<f64>,
+}
+
+/// A running mpv with its IPC socket. Killing on drop keeps an aborted
+/// playback task from leaving mpv behind; the socket file is removed on drop.
+pub struct MpvProcess {
+    pub child: Child,
+    socket: PathBuf,
+}
+
+impl MpvProcess {
+    /// Spawn mpv and connect to its IPC socket.
+    pub async fn launch(
+        options: &PlayerOptions,
+        spec: &LaunchSpec<'_>,
+    ) -> Result<(Self, MpvIpc, mpsc::UnboundedReceiver<PlayerEvent>)> {
+        let socket = socket_path();
+        let _ = std::fs::remove_file(&socket);
+        let args = mpv_args(options, spec, &socket);
+        let mut command = Command::new(&options.program);
+        command.args(&args).kill_on_drop(true);
+        if options.terminal {
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        } else {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
+        let child = command.spawn().with_context(|| {
+            format!(
+                "could not start {}: is mpv installed and on PATH?",
+                options.program.display()
+            )
+        })?;
+        let mut process = MpvProcess { child, socket };
+        let connected = tokio::select! {
+            r = MpvIpc::connect(&process.socket, options.connect_timeout) => r,
+            status = process.child.wait() => {
+                let status = status.context("waiting for mpv")?;
+                bail!("mpv exited during startup ({status}); check its arguments and configuration")
+            }
+        };
+        let (ipc, events) = connected?;
+        Ok((process, ipc, events))
+    }
+
+    /// Wait for mpv to exit, killing it after `grace`.
+    pub async fn finish(&mut self, grace: Duration) {
+        if tokio::time::timeout(grace, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
+    }
+}
+
+impl Drop for MpvProcess {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Arguments for mpv. The URL comes last, after `--`.
+pub fn mpv_args(options: &PlayerOptions, spec: &LaunchSpec<'_>, socket: &Path) -> Vec<String> {
+    let mut args = vec![
+        format!("--input-ipc-server={}", socket.display()),
+        format!("--force-media-title={}", spec.title),
+        // Exit when the file ends so we see the end of playback.
+        "--idle=no".to_string(),
+        "--keep-open=no".to_string(),
+    ];
+    if !options.terminal {
+        args.push("--no-terminal".to_string());
+    }
+    if let Some(start) = spec.start_seconds.filter(|s| *s > 0.0) {
+        args.push(format!("--start={start:.3}"));
+    }
+    args.extend(options.extra_args.iter().cloned());
+    args.push("--".to_string());
+    args.push(spec.url.to_string());
+    args
+}
+
+/// A fresh socket path in `$XDG_RUNTIME_DIR` (private to the user) or the temp dir.
+pub fn socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join(format!(
+        "jellyfin-tui-mpv-{}-{}.sock",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// A unique, empty directory for tests.
+#[cfg(test)]
+pub fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "jellyfin-tui-test-{name}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_arguments() {
+        let spec = LaunchSpec {
+            url: "http://h/Videos/1/stream?api_key=t",
+            title: "Show - S01E02 - Pilot",
+            start_seconds: Some(90.5),
+        };
+        let options = PlayerOptions {
+            extra_args: vec!["--fs".into()],
+            ..Default::default()
+        };
+        let args = mpv_args(&options, &spec, Path::new("/run/x.sock"));
+        assert_eq!(args[0], "--input-ipc-server=/run/x.sock");
+        assert_eq!(args[1], "--force-media-title=Show - S01E02 - Pilot");
+        assert!(args.contains(&"--no-terminal".to_string()));
+        assert!(args.contains(&"--start=90.500".to_string()));
+        let n = args.len();
+        assert_eq!(args[n - 3], "--fs");
+        assert_eq!(args[n - 2], "--");
+        assert_eq!(args[n - 1], spec.url);
+
+        let spec = LaunchSpec {
+            start_seconds: None,
+            ..spec
+        };
+        let options = PlayerOptions {
+            terminal: true,
+            ..Default::default()
+        };
+        let args = mpv_args(&options, &spec, Path::new("/run/x.sock"));
+        assert!(!args.iter().any(|a| a.starts_with("--start")));
+        assert!(!args.contains(&"--no-terminal".to_string()));
+    }
+
+    #[test]
+    fn socket_paths_are_unique() {
+        let a = socket_path();
+        let b = socket_path();
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().ends_with(".sock"));
+        // sockaddr_un.sun_path is limited to 108 bytes.
+        assert!(a.as_os_str().len() < 108);
+    }
+
+    #[tokio::test]
+    async fn missing_mpv_is_a_clear_error() {
+        let options = PlayerOptions {
+            program: PathBuf::from("/nonexistent/mpv"),
+            ..Default::default()
+        };
+        let spec = LaunchSpec {
+            url: "http://h/?api_key=secret",
+            title: "t",
+            start_seconds: None,
+        };
+        let err = MpvProcess::launch(&options, &spec).await.err().unwrap();
+        let text = format!("{err:#}");
+        assert!(text.contains("is mpv installed"), "{text}");
+        assert!(!text.contains("secret"));
+    }
+
+    /// Launches the real mpv (idle, no audio/video) and checks the IPC handshake.
+    /// Run with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs mpv installed"]
+    async fn real_mpv_handshake() {
+        use super::super::ipc::MpvCommand;
+        let socket = socket_path();
+        let mut child = Command::new("mpv")
+            .args([
+                "--idle=yes",
+                "--no-video",
+                "--ao=null",
+                "--no-config",
+                "--no-terminal",
+                &format!("--input-ipc-server={}", socket.display()),
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (ipc, mut events) = MpvIpc::connect(&socket, Duration::from_secs(10))
+            .await
+            .unwrap();
+        ipc.observe_defaults().await.unwrap();
+        ipc.set_pause(true).await.unwrap();
+        // With no file loaded, seeking fails cleanly.
+        assert!(
+            ipc.request(MpvCommand::Seek {
+                seconds: 1.0,
+                mode: super::super::ipc::SeekMode::Relative
+            })
+            .await
+            .is_err()
+        );
+        ipc.quit().await.unwrap();
+        // The pause change is observed, and the event stream ends when mpv exits.
+        let mut saw_pause = false;
+        let closed = loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+                Ok(Some(ev)) => saw_pause |= ev == PlayerEvent::Pause(true),
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(saw_pause);
+        assert!(closed, "event stream did not end after quit");
+        child.wait().await.unwrap();
+        let _ = std::fs::remove_file(socket);
+    }
+}

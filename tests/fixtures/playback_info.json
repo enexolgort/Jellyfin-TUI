@@ -1,0 +1,53 @@
+{
+  "MediaSources": [
+    {
+      "Protocol": "File",
+      "Id": "src1",
+      "Path": "/media/movies/Example (2020)/Example.mkv",
+      "Type": "Default",
+      "Container": "mkv",
+      "Size": 4294967296,
+      "Name": "Example",
+      "IsRemote": false,
+      "ETag": "abc",
+      "RunTimeTicks": 72000000000,
+      "SupportsTranscoding": true,
+      "SupportsDirectStream": true,
+      "SupportsDirectPlay": true,
+      "IsInfiniteStream": false,
+      "RequiresOpening": false,
+      "RequiresClosing": false,
+      "SupportsProbing": true,
+      "MediaStreams": [
+        {"Codec": "hevc", "Type": "Video", "Index": 0, "IsDefault": true, "IsExternal": false, "DisplayTitle": "4K HEVC HDR", "Width": 3840, "Height": 2160},
+        {"Codec": "eac3", "Language": "eng", "Type": "Audio", "Index": 1, "IsDefault": true, "IsExternal": false, "DisplayTitle": "English - Dolby Digital+ - 5.1 - Default", "Channels": 6},
+        {"Codec": "subrip", "Language": "fre", "Type": "Subtitle", "Index": 2, "IsDefault": false, "IsExternal": false, "DisplayTitle": "French - SUBRIP"}
+      ],
+      "MediaAttachments": [],
+      "Formats": [],
+      "Bitrate": 25000000,
+      "RequiredHttpHeaders": {},
+      "DefaultAudioStreamIndex": 1,
+      "DefaultSubtitleStreamIndex": -1
+    },
+    {
+      "Protocol": "File",
+      "Id": "src2",
+      "Container": "avi",
+      "Name": "Example (old rip)",
+      "RunTimeTicks": 72000000000,
+      "SupportsTranscoding": true,
+      "SupportsDirectStream": false,
+      "SupportsDirectPlay": false,
+      "TranscodingUrl": "/videos/item1/master.m3u8?DeviceId=dev1&MediaSourceId=src2&VideoCodec=h264&AudioCodec=aac&PlaySessionId=ps123&ApiKey=0123456789abcdef&TranscodingMaxAudioChannels=6&TranscodeReasons=ContainerNotSupported",
+      "TranscodingSubProtocol": "hls",
+      "TranscodingContainer": "ts",
+      "MediaStreams": [
+        {"Codec": "mpeg4", "Type": "Video", "Index": 0, "IsDefault": true, "IsExternal": false},
+        {"Codec": "mp3", "Type": "Audio", "Index": 1, "IsDefault": true, "IsExternal": false}
+      ],
+      "DefaultAudioStreamIndex": 1
+    }
+  ],
+  "PlaySessionId": "ps123"
+}

@@ -1,5 +1,6 @@
 mod api;
 mod config;
+mod player;
 mod tui;
 
 use anyhow::{Context, Result, bail};
@@ -37,6 +38,11 @@ enum Command {
     Status,
     /// List your libraries.
     Libraries,
+    /// Play an item by id (resumes where you left off).
+    Play {
+        /// The item id, e.g. from the web UI's URL.
+        item_id: String,
+    },
 }
 
 #[tokio::main]
@@ -59,6 +65,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Logout) => logout(&paths, &config).await,
         Some(Command::Status) => status(&paths, &config).await,
         Some(Command::Libraries) => libraries(&paths, &config).await,
+        Some(Command::Play { item_id }) => play(&paths, &config, &item_id).await,
         None => match Session::load(&paths)? {
             Some(_) => {
                 let (session, client) = session_client(&paths, &config)?;
@@ -217,4 +224,47 @@ async fn libraries(paths: &Paths, config: &Config) -> Result<()> {
         println!("{:<30} {kind}", item.name);
     }
     Ok(())
+}
+
+async fn play(paths: &Paths, config: &Config, item_id: &str) -> Result<()> {
+    use player::{PlayRequest, PlaybackEvent, PlayerOptions};
+    let (session, client) = session_client(paths, config)?;
+    let item = client.playback_item(&session.user_id, item_id).await?;
+    let request = PlayRequest::from_item(&session.user_id, &item);
+    match request.resume_ticks {
+        Some(t) => println!(
+            "Playing {} from {}",
+            request.title,
+            format_seconds(api::playback::ticks_to_seconds(t))
+        ),
+        None => println!("Playing {}", request.title),
+    }
+    let mut handle = player::spawn_playback(client, request, PlayerOptions::default());
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            PlaybackEvent::Starting { method, .. } => println!("Stream: {method}"),
+            PlaybackEvent::Warning(e) => eprintln!("warning: {e}"),
+            PlaybackEvent::Finished(_) | PlaybackEvent::Failed(_) => break,
+            _ => {}
+        }
+    }
+    let outcome = handle.task.await??;
+    if let Some(e) = &outcome.error {
+        eprintln!("mpv could not play the stream: {e}");
+    }
+    let position = format_seconds(api::playback::ticks_to_seconds(outcome.position_ticks));
+    if outcome.reached_end {
+        println!("Finished.");
+    } else {
+        println!("Stopped at {position}.");
+    }
+    if !outcome.stopped_reported {
+        eprintln!("warning: the server was not told that playback stopped");
+    }
+    Ok(())
+}
+
+fn format_seconds(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
