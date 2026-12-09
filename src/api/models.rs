@@ -48,16 +48,51 @@ pub struct ItemsResult<T> {
     pub total_record_count: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+/// Any library item: folder, movie, series, season, episode, album, track…
+/// Request extra fields with `Fields=` to fill the optional ones.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+#[allow(dead_code)] // fields are consumed progressively by the TUI, player and home screen
 pub struct BaseItem {
-    #[allow(dead_code)] // used for navigation from v0.2.0
     pub id: String,
     pub name: String,
     #[serde(rename = "Type")]
     pub item_type: Option<String>,
     pub collection_type: Option<String>,
+    pub is_folder: Option<bool>,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    /// Duration in ticks (1 s = 10,000,000 ticks).
+    pub run_time_ticks: Option<i64>,
+    pub community_rating: Option<f32>,
+    pub official_rating: Option<String>,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub season_id: Option<String>,
+    /// Episode number (or track number).
+    pub index_number: Option<i32>,
+    /// Season number (or disc number).
+    pub parent_index_number: Option<i32>,
+    pub child_count: Option<i32>,
+    pub media_type: Option<String>,
+    pub user_data: Option<UserItemData>,
 }
+
+/// Per-user state of an item.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+#[allow(dead_code)]
+pub struct UserItemData {
+    pub playback_position_ticks: i64,
+    pub played: bool,
+    pub is_favorite: bool,
+    pub unplayed_item_count: Option<i32>,
+    pub played_percentage: Option<f64>,
+}
+
+/// Ticks per second in Jellyfin's time unit.
+#[allow(dead_code)]
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
 
 #[cfg(test)]
 mod tests {

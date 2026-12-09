@@ -1,6 +1,9 @@
 //! Typed client for the Jellyfin REST API. Knows nothing about the UI.
 
+pub mod items; // browsing: item lists, seasons, episodes (TUI agent)
+pub mod library; // home screen + user actions: resume, next up, latest, search, played, favorite
 pub mod models;
+pub mod playback; // PlaybackInfo, stream URLs, progress reporting (player agent)
 
 use anyhow::{Context, Result, anyhow, bail};
 use models::*;
@@ -167,6 +170,46 @@ impl Client {
             .json()
             .await
             .with_context(|| format!("unexpected response from {path}"))
+    }
+
+    /// Generic request for endpoint modules: sends `body` as JSON when given,
+    /// returns the successful response (errors are mapped like everywhere else).
+    #[allow(dead_code)]
+    async fn execute(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response> {
+        let mut builder = self.request(method, path)?.query(query);
+        if let Some(body) = body {
+            builder = builder.json(body);
+        }
+        self.send(builder, path).await
+    }
+
+    /// Like `execute`, then decode the JSON response.
+    #[allow(dead_code)]
+    async fn execute_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<T> {
+        let response = self.execute(method, path, query, body).await?;
+        response
+            .json()
+            .await
+            .with_context(|| format!("unexpected response from {path}"))
+    }
+
+    /// The access token, for URLs handed to external programs (mpv).
+    /// Such URLs contain a secret: never log or display them.
+    #[allow(dead_code)]
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
     }
 
     // --- System ---------------------------------------------------------------
