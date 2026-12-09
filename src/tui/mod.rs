@@ -23,7 +23,7 @@ use crate::api::models::{BaseItem, ItemsResult};
 use crate::config::{Config, Session};
 use crate::player::{self, PlayRequest, PlayerControl, PlayerOptions};
 use anyhow::Result;
-use app::{App, AppEvent, Effect, Source, UserDataChange, is_audio};
+use app::{App, AppEvent, Effect, Section, Source, UserDataChange, home_page, is_audio};
 use futures_util::StreamExt;
 use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
@@ -80,12 +80,16 @@ async fn event_loop(
         let mut effects = tokio::select! {
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                    let action = if app.viewer {
-                        input::viewer_key_to_action(key)
+                    if app.search.is_some() {
+                        input::text_key(key).map(|k| app.handle_text(k)).unwrap_or_default()
                     } else {
-                        input::key_to_action(key)
-                    };
-                    action.map(|a| app.handle_action(a)).unwrap_or_default()
+                        let action = if app.viewer {
+                            input::viewer_key_to_action(key)
+                        } else {
+                            input::key_to_action(key)
+                        };
+                        action.map(|a| app.handle_action(a)).unwrap_or_default()
+                    }
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
                     if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
@@ -108,6 +112,28 @@ async fn event_loop(
 
 /// Wait this long before fetching an image, in case the selection moves on.
 const IMAGE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Items shown in a home section or in search results.
+const SECTION_LIMIT: u32 = 100;
+
+async fn fetch_section(
+    client: &Client,
+    user_id: &str,
+    section: Section,
+) -> Result<ItemsResult<BaseItem>> {
+    match section {
+        Section::ContinueWatching => client.continue_watching(user_id, SECTION_LIMIT).await,
+        Section::NextUp => client.next_up(user_id, SECTION_LIMIT).await,
+        Section::RecentlyAdded => {
+            let items = client.latest(user_id, None, SECTION_LIMIT).await?;
+            Ok(ItemsResult {
+                total_record_count: items.len() as u32,
+                items,
+            })
+        }
+        Section::Favorites => client.favorites(user_id, SECTION_LIMIT).await,
+    }
+}
 
 /// Most items queued at once when playing a whole album, season or playlist.
 const QUEUE_LIMIT: u32 = 1000;
@@ -262,7 +288,9 @@ async fn fetch(
     limit: u32,
 ) -> Result<ItemsResult<BaseItem>> {
     match source {
-        Source::Views => client.user_views(user_id).await,
+        Source::Home => client.user_views(user_id).await.map(home_page),
+        Source::Section(section) => fetch_section(client, user_id, *section).await,
+        Source::Search { term } => client.search(user_id, term, SECTION_LIMIT).await,
         Source::Children { parent_id } => {
             client.items(user_id, parent_id, start_index, limit).await
         }

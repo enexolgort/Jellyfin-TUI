@@ -39,12 +39,10 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Pause/seek/stop/next/previous controls from the TUI (player bar + keys)
 
 ## v0.4.0 — Home screen & library actions
-API calls for Continue Watching, Next Up, Recently Added and search exist (`src/api/library.rs`); the screens do not yet.
-
-- [ ] Continue Watching: `GET /UserItems/Resume`
-- [ ] Next Up: `GET /Shows/NextUp`
-- [ ] Recently Added: `GET /Items/Latest`
-- [ ] Search: `GET /Items?searchTerm=…&Recursive=true`
+- [x] Continue Watching: `GET /UserItems/Resume`
+- [x] Next Up: `GET /Shows/NextUp`
+- [x] Recently Added: `GET /Items/Latest`
+- [x] Search: `GET /Items?searchTerm=…&Recursive=true`
 - [x] Mark played/unplayed: `POST`/`DELETE /UserPlayedItems/{id}`
 - [x] Favorites: `POST`/`DELETE /UserFavoriteItems/{id}`
 - [x] Autoplay next episode (across seasons)

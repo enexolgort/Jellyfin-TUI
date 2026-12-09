@@ -63,7 +63,22 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn render_header(frame: &mut Frame, app: &App, area: Rect) {
+const SEARCH_BUTTON: &str = "[/ Search] ";
+
+fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
+    let button_width = Span::raw(SEARCH_BUTTON).width() as u16;
+    let [area, button] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(button_width)]).areas(area);
+    let style = if app.search.is_some() {
+        Style::new()
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(ACCENT)
+    };
+    frame.render_widget(Paragraph::new(Span::styled(SEARCH_BUTTON, style)), button);
+    app.hits.push(button, Target::SearchButton);
     let line = Line::from(vec![
         Span::styled(
             " jellyfin-tui ",
@@ -122,7 +137,7 @@ fn item_label(item: &BaseItem) -> String {
 
 fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::List && !app.show_help;
-    let title = app.level().map_or("Libraries".into(), |l| l.title.clone());
+    let title = app.level().map_or("Home".into(), |l| l.title.clone());
     let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -581,6 +596,22 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right.len() as u16)])
             .areas(area);
 
+    if let Some(text) = &app.search {
+        let line = Line::from(vec![
+            Span::styled(
+                " Search: ",
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(text.clone()),
+            Span::styled("▏", Style::new().fg(ACCENT)),
+            Span::styled(
+                "   Enter search · Esc cancel",
+                Style::new().fg(Color::DarkGray),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
     let (text, style) = match (&app.status, level) {
         (Some(s), _) => (
             s.text.clone(),
@@ -691,7 +722,7 @@ mod tests {
         let screen = draw(&mut app, 110, 24);
         assert!(screen.contains("jellyfin-tui"), "{screen}");
         assert!(screen.contains("alice @ http://jf.lan:8096"), "{screen}");
-        assert!(screen.contains("Libraries › Movies"), "{screen}");
+        assert!(screen.contains("Home › Movies"), "{screen}");
         assert!(screen.contains("The Matrix"), "{screen}");
         assert!(screen.contains("Trilogy"), "{screen}");
         assert!(screen.contains("2006"), "{screen}");
@@ -926,5 +957,18 @@ mod tests {
         // the next track of the same album reuses the cached cover
         app.handle_action(Action::Down);
         assert!(app.image_effects().is_empty());
+    }
+
+    #[test]
+    fn header_search_button_and_search_box() {
+        let mut app = movies_app();
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("[/ Search]"), "{out}");
+        assert!(app.hits.rect_of(Target::SearchButton).is_some());
+        app.handle_action(Action::Search);
+        app.handle_text(crate::tui::app::TextKey::Char('x'));
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("Search: x▏"), "{out}");
+        assert!(out.contains("Enter search · Esc cancel"), "{out}");
     }
 }
