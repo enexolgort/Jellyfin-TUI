@@ -2,6 +2,7 @@
 //! is never printed or put into error messages.
 
 use super::ipc::{MpvIpc, PlayerEvent};
+use super::tracks::MpvTrack;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -43,6 +44,10 @@ pub struct LaunchSpec<'a> {
     pub title: &'a str,
     /// Resume position in seconds.
     pub start_seconds: Option<f64>,
+    /// `--aid` (mpv's own track id; contains no secret). `None`: mpv decides.
+    pub aid: Option<MpvTrack>,
+    /// `--sid` (mpv's own track id or `no`). `None`: mpv decides.
+    pub sid: Option<MpvTrack>,
 }
 
 /// A running mpv with its IPC socket. Killing on drop keeps an aborted
@@ -124,6 +129,12 @@ pub fn mpv_args(options: &PlayerOptions, spec: &LaunchSpec<'_>, socket: &Path) -
     if let Some(start) = spec.start_seconds.filter(|s| *s > 0.0) {
         args.push(format!("--start={start:.3}"));
     }
+    if let Some(aid) = spec.aid {
+        args.push(format!("--aid={}", aid.value()));
+    }
+    if let Some(sid) = spec.sid {
+        args.push(format!("--sid={}", sid.value()));
+    }
     args.extend(options.extra_args.iter().cloned());
     args
 }
@@ -161,6 +172,8 @@ mod tests {
         let spec = LaunchSpec {
             title: "Show - S01E02 - Pilot",
             start_seconds: Some(90.5),
+            aid: Some(MpvTrack::Id(2)),
+            sid: Some(MpvTrack::Off),
         };
         let options = PlayerOptions {
             extra_args: vec!["--fs".into()],
@@ -172,6 +185,8 @@ mod tests {
         assert!(args.contains(&"--no-terminal".to_string()));
         assert!(args.contains(&"--start=90.500".to_string()));
         assert!(args.contains(&"--idle=once".to_string()));
+        assert!(args.contains(&"--aid=2".to_string()));
+        assert!(args.contains(&"--sid=no".to_string()));
         assert_eq!(args.last().unwrap(), "--fs");
         assert!(
             !args
@@ -181,6 +196,8 @@ mod tests {
 
         let spec = LaunchSpec {
             start_seconds: None,
+            aid: None,
+            sid: Some(MpvTrack::Id(1)),
             ..spec
         };
         let options = PlayerOptions {
@@ -189,6 +206,8 @@ mod tests {
         };
         let args = mpv_args(&options, &spec, Path::new("/run/x.sock"));
         assert!(!args.iter().any(|a| a.starts_with("--start")));
+        assert!(!args.iter().any(|a| a.starts_with("--aid")));
+        assert!(args.contains(&"--sid=1".to_string()));
         assert!(!args.contains(&"--no-terminal".to_string()));
     }
 
@@ -211,6 +230,8 @@ mod tests {
         let spec = LaunchSpec {
             title: "t",
             start_seconds: None,
+            aid: None,
+            sid: None,
         };
         let err = MpvProcess::launch(&options, &spec).await.err().unwrap();
         let text = format!("{err:#}");

@@ -6,11 +6,12 @@
 
 use super::ipc::{EndReason, MpvCommand, MpvIpc, PlayerEvent, SeekMode};
 use super::mpv::{LaunchSpec, MpvProcess, PlayerOptions};
+use super::tracks::plan_tracks;
 use crate::api::Client;
 use crate::api::models::BaseItem;
 use crate::api::playback::{
     DEFAULT_MAX_STREAMING_BITRATE, PlayMethod, PlaybackInfoOptions, PlaybackReport, ProgressEvent,
-    SelectedStream, seconds_to_ticks, ticks_to_seconds,
+    SelectedStream, StreamUrl, seconds_to_ticks, ticks_to_seconds,
 };
 use anyhow::Result;
 use std::time::Duration;
@@ -33,6 +34,10 @@ pub struct PlayRequest {
     pub resume_ticks: Option<i64>,
     pub max_streaming_bitrate: u64,
     pub media_source_id: Option<String>,
+    /// Jellyfin audio stream index (`MediaStream.Index`); `None`: server/mpv default.
+    pub audio_stream_index: Option<i32>,
+    /// Jellyfin subtitle stream index; `-1` turns subtitles off; `None`: default.
+    pub subtitle_stream_index: Option<i32>,
 }
 
 impl PlayRequest {
@@ -45,7 +50,25 @@ impl PlayRequest {
             resume_ticks: None,
             max_streaming_bitrate: DEFAULT_MAX_STREAMING_BITRATE,
             media_source_id: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
         }
+    }
+
+    /// Play these streams (from the track picker). `media_source_id` should be
+    /// the source the indexes belong to (`TrackChoices::media_source_id`).
+    pub fn with_tracks(
+        mut self,
+        media_source_id: Option<String>,
+        audio: Option<i32>,
+        subtitle: Option<i32>,
+    ) -> Self {
+        if media_source_id.is_some() {
+            self.media_source_id = media_source_id;
+        }
+        self.audio_stream_index = audio;
+        self.subtitle_stream_index = subtitle;
+        self
     }
 
     /// Title, media type and resume position taken from the item.
@@ -322,7 +345,9 @@ pub async fn run_playback(
                 max_streaming_bitrate: request.max_streaming_bitrate,
                 start_time_ticks: resume_ticks,
                 media_source_id: request.media_source_id.clone(),
-                ..Default::default()
+                // For transcodes the server builds these into the TranscodingUrl.
+                audio_stream_index: request.audio_stream_index,
+                subtitle_stream_index: request.subtitle_stream_index,
             },
         )
         .await?;
@@ -332,6 +357,25 @@ pub async fn run_playback(
         method: stream.method,
         media_source_id: stream.media_source_id.clone(),
     });
+
+    let plan = info
+        .media_sources
+        .iter()
+        .find(|s| s.id == stream.media_source_id)
+        .map(|source| {
+            plan_tracks(
+                client,
+                &request.item_id,
+                source,
+                stream.method,
+                request.audio_stream_index,
+                request.subtitle_stream_index,
+            )
+        })
+        .unwrap_or_default();
+    for warning in &plan.warnings {
+        let _ = events.send(PlaybackEvent::Warning(warning.clone()));
+    }
 
     let mut reporter = Reporter {
         client: client.clone(),
@@ -352,61 +396,37 @@ pub async fn run_playback(
     let spec = LaunchSpec {
         title,
         start_seconds: resume_ticks.map(ticks_to_seconds),
+        aid: plan.aid,
+        sid: plan.sid,
     };
     let (mut process, ipc, mut player_events) = MpvProcess::launch(options, &spec).await?;
     reporter.stopped = false;
 
-    let mut state = PlayerState {
-        position: resume_ticks.map(ticks_to_seconds).unwrap_or(0.0),
-        ..Default::default()
+    let mut session = Session {
+        ipc: &ipc,
+        events,
+        state: PlayerState {
+            position: resume_ticks.map(ticks_to_seconds).unwrap_or(0.0),
+            ..Default::default()
+        },
+        reporter,
+        pending_subtitle: plan.external_subtitle,
     };
-    if let Err(e) = ipc.observe_defaults().await {
-        let _ = events.send(PlaybackEvent::Warning(format!(
-            "could not observe mpv properties: {e:#}"
-        )));
-    }
-    // Only now open the file, so no event from the start of playback is missed.
-    if let Err(e) = ipc.load_file(stream.url.expose()).await {
+    let exited = async {
+        let _ = process.child.wait().await;
+    };
+    let result = session
+        .run(&stream.url, &mut player_events, &mut controls, exited)
+        .await;
+    let Session {
+        state,
+        mut reporter,
+        ..
+    } = session;
+    if let Err(e) = result {
         let _ = ipc.quit().await;
         process.finish(Duration::from_secs(2)).await;
-        return Err(e.context("mpv could not open the stream"));
-    }
-
-    let mut ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + PROGRESS_INTERVAL,
-        PROGRESS_INTERVAL,
-    );
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut controls_open = true;
-
-    loop {
-        tokio::select! {
-            event = player_events.recv() => {
-                let Some(event) = event else { break };
-                handle_player_event(event, &mut state, &mut reporter, events).await;
-            }
-            control = controls.recv(), if controls_open => match control {
-                Some(control) => {
-                    if let Err(e) = apply_control(&ipc, control).await {
-                        let _ = events.send(PlaybackEvent::Warning(format!("{e:#}")));
-                    }
-                }
-                // The UI dropped its handle: keep playing until mpv exits.
-                None => controls_open = false,
-            },
-            _ = ticker.tick() => {
-                reporter.progress(ProgressEvent::TimeUpdate, events).await;
-            }
-            _ = process.child.wait() => {
-                // Drain what mpv wrote before exiting, then stop.
-                while let Ok(Some(event)) =
-                    tokio::time::timeout(Duration::from_millis(500), player_events.recv()).await
-                {
-                    handle_player_event(event, &mut state, &mut reporter, events).await;
-                }
-                break;
-            }
-        }
+        return Err(e);
     }
     process.finish(Duration::from_secs(3)).await;
 
@@ -456,71 +476,156 @@ async fn apply_control(ipc: &MpvIpc, control: PlayerControl) -> Result<()> {
     }
 }
 
-async fn mark_started(
-    state: &PlayerState,
-    reporter: &mut Reporter,
-    events: &mpsc::UnboundedSender<PlaybackEvent>,
-) {
-    if !reporter.started {
-        reporter.start(events).await;
-        let _ = events.send(PlaybackEvent::Started {
-            duration: state.duration,
-        });
-    }
+/// A running mpv: loads the file, follows its events and applies controls.
+struct Session<'a> {
+    ipc: &'a MpvIpc,
+    events: &'a mpsc::UnboundedSender<PlaybackEvent>,
+    state: PlayerState,
+    reporter: Reporter,
+    /// External subtitle to add once the file is loaded (contains the token).
+    pending_subtitle: Option<StreamUrl>,
 }
 
-async fn handle_player_event(
-    event: PlayerEvent,
-    state: &mut PlayerState,
-    reporter: &mut Reporter,
-    events: &mpsc::UnboundedSender<PlaybackEvent>,
-) {
-    match event {
-        PlayerEvent::TimePos(Some(pos)) => {
-            // mpv may load the file before our IPC connection exists, so the
-            // first position (sent right after observe_property) also counts.
-            mark_started(state, reporter, events).await;
-            state.position = pos;
-            reporter.report.position_ticks = seconds_to_ticks(pos);
-            let second = pos.floor() as i64;
-            if state.last_emitted_second != Some(second) {
-                state.last_emitted_second = Some(second);
-                let _ = events.send(PlaybackEvent::Position {
-                    position: pos,
-                    duration: state.duration,
-                    paused: state.paused,
-                });
+impl Session<'_> {
+    /// Open `url`, then run until mpv closes the connection or `exited`
+    /// completes. Errors only if mpv refuses to open the stream.
+    async fn run(
+        &mut self,
+        url: &StreamUrl,
+        player_events: &mut mpsc::UnboundedReceiver<PlayerEvent>,
+        controls: &mut mpsc::UnboundedReceiver<PlayerControl>,
+        exited: impl Future<Output = ()>,
+    ) -> Result<()> {
+        if let Err(e) = self.ipc.observe_defaults().await {
+            self.warn(format!("could not observe mpv properties: {e:#}"));
+        }
+        // Only now open the file, so no event from the start of playback is missed.
+        self.ipc
+            .load_file(url.expose())
+            .await
+            .map_err(|e| e.context("mpv could not open the stream"))?;
+
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROGRESS_INTERVAL,
+            PROGRESS_INTERVAL,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut controls_open = true;
+        tokio::pin!(exited);
+
+        loop {
+            tokio::select! {
+                event = player_events.recv() => {
+                    let Some(event) = event else { break };
+                    self.handle_player_event(event).await;
+                }
+                control = controls.recv(), if controls_open => match control {
+                    Some(control) => {
+                        if let Err(e) = apply_control(self.ipc, control).await {
+                            self.warn(format!("{e:#}"));
+                        }
+                    }
+                    // The UI dropped its handle: keep playing until mpv exits.
+                    None => controls_open = false,
+                },
+                _ = ticker.tick() => {
+                    self.reporter.progress(ProgressEvent::TimeUpdate, self.events).await;
+                }
+                _ = &mut exited => {
+                    // Drain what mpv wrote before exiting, then stop.
+                    while let Ok(Some(event)) =
+                        tokio::time::timeout(Duration::from_millis(500), player_events.recv()).await
+                    {
+                        self.handle_player_event(event).await;
+                    }
+                    break;
+                }
             }
         }
-        PlayerEvent::TimePos(None) => {}
-        PlayerEvent::Duration(d) => state.duration = d,
-        PlayerEvent::Pause(paused) => {
-            let changed = state.paused != paused;
-            state.paused = paused;
-            reporter.report.is_paused = paused;
-            if changed {
-                let _ = events.send(PlaybackEvent::Paused(paused));
-                let name = if paused {
-                    ProgressEvent::Pause
-                } else {
-                    ProgressEvent::Unpause
-                };
-                reporter.progress(name, events).await;
-            }
+        Ok(())
+    }
+
+    fn warn(&self, message: String) {
+        let _ = self.events.send(PlaybackEvent::Warning(message));
+    }
+
+    async fn mark_started(&mut self) {
+        if !self.reporter.started {
+            self.reporter.start(self.events).await;
+            let _ = self.events.send(PlaybackEvent::Started {
+                duration: self.state.duration,
+            });
         }
-        PlayerEvent::FileLoaded => mark_started(state, reporter, events).await,
-        PlayerEvent::Seek => state.seeking = true,
-        PlayerEvent::PlaybackRestart => {
-            if state.seeking {
-                state.seeking = false;
-                let _ = events.send(PlaybackEvent::Seeked {
-                    position: state.position,
-                });
-                reporter.progress(ProgressEvent::TimeUpdate, events).await;
-            }
+    }
+
+    /// `sub-add` needs a loaded file: called on `file-loaded` (or the first
+    /// `playback-restart`), at most once.
+    async fn add_pending_subtitle(&mut self) {
+        if let Some(url) = self.pending_subtitle.take()
+            && let Err(e) = self.ipc.sub_add(url.expose()).await
+        {
+            // The error names the command only, never the URL.
+            self.warn(format!("could not load the external subtitle: {e:#}"));
         }
-        PlayerEvent::EndFile { reason, error } => state.end = Some((reason, error)),
-        PlayerEvent::Shutdown => {}
+    }
+
+    async fn handle_player_event(&mut self, event: PlayerEvent) {
+        let state = &mut self.state;
+        match event {
+            PlayerEvent::TimePos(Some(pos)) => {
+                // mpv may load the file before our IPC connection exists, so the
+                // first position (sent right after observe_property) also counts.
+                self.mark_started().await;
+                let state = &mut self.state;
+                state.position = pos;
+                self.reporter.report.position_ticks = seconds_to_ticks(pos);
+                let second = pos.floor() as i64;
+                if state.last_emitted_second != Some(second) {
+                    state.last_emitted_second = Some(second);
+                    let _ = self.events.send(PlaybackEvent::Position {
+                        position: pos,
+                        duration: state.duration,
+                        paused: state.paused,
+                    });
+                }
+            }
+            PlayerEvent::TimePos(None) => {}
+            PlayerEvent::Duration(d) => state.duration = d,
+            PlayerEvent::Pause(paused) => {
+                let changed = state.paused != paused;
+                state.paused = paused;
+                self.reporter.report.is_paused = paused;
+                if changed {
+                    let _ = self.events.send(PlaybackEvent::Paused(paused));
+                    let name = if paused {
+                        ProgressEvent::Pause
+                    } else {
+                        ProgressEvent::Unpause
+                    };
+                    self.reporter.progress(name, self.events).await;
+                }
+            }
+            PlayerEvent::FileLoaded => {
+                self.add_pending_subtitle().await;
+                self.mark_started().await;
+            }
+            PlayerEvent::Seek => state.seeking = true,
+            PlayerEvent::PlaybackRestart => {
+                self.add_pending_subtitle().await;
+                let state = &mut self.state;
+                if state.seeking {
+                    state.seeking = false;
+                    let _ = self.events.send(PlaybackEvent::Seeked {
+                        position: state.position,
+                    });
+                    self.reporter
+                        .progress(ProgressEvent::TimeUpdate, self.events)
+                        .await;
+                }
+            }
+            PlayerEvent::EndFile { reason, error } => state.end = Some((reason, error)),
+            PlayerEvent::Shutdown => {}
+        }
     }
 }
 
@@ -574,6 +679,173 @@ mod tests {
             ..item
         };
         assert_eq!(PlayRequest::from_item("u", &fresh).resume_ticks, None);
+    }
+
+    #[test]
+    fn request_with_tracks() {
+        let r = PlayRequest::new("u", "i").with_tracks(Some("src9".into()), Some(2), Some(-1));
+        assert_eq!(r.media_source_id.as_deref(), Some("src9"));
+        assert_eq!(r.audio_stream_index, Some(2));
+        assert_eq!(r.subtitle_stream_index, Some(-1));
+        let r = PlayRequest::new("u", "i").with_tracks(None, None, Some(4));
+        assert_eq!(r.media_source_id, None);
+        assert_eq!(r.subtitle_stream_index, Some(4));
+    }
+
+    /// A fake mpv over a Unix socket: answers every command, reports
+    /// `file-loaded` a little after `loadfile`, and ends playback once it got
+    /// `sub-add`. The external subtitle must only be sent after the load.
+    #[tokio::test]
+    async fn sub_add_is_sent_only_after_the_file_is_loaded() {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        const TOKEN: &str = "sess-s3cret";
+        let dir = super::super::mpv::test_dir("session-subadd");
+        let socket = dir.join("mpv.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fake = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, write) = stream.into_split();
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut lines = BufReader::new(read).lines();
+            // (command, whether file-loaded had been sent when it arrived)
+            let mut received: Vec<(Value, bool)> = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let cmd = v["command"].clone();
+                received.push((
+                    cmd.clone(),
+                    loaded.load(std::sync::atomic::Ordering::SeqCst),
+                ));
+                let reply =
+                    json!({"request_id": v["request_id"], "error": "success", "data": null});
+                write
+                    .lock()
+                    .await
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if cmd[0] == "loadfile" {
+                    let (write, loaded) = (write.clone(), loaded.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                        write
+                            .lock()
+                            .await
+                            .write_all(
+                                b"{\"event\":\"file-loaded\"}\n{\"event\":\"playback-restart\"}\n",
+                            )
+                            .await
+                            .unwrap();
+                    });
+                }
+                if cmd[0] == "sub-add" {
+                    write
+                        .lock()
+                        .await
+                        .write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n{\"event\":\"shutdown\"}\n")
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+            received
+        });
+
+        // Nothing listens on port 9 locally: reports fail fast as warnings.
+        let client = Client::new("http://127.0.0.1:9", "dev")
+            .unwrap()
+            .with_token(TOKEN);
+        let stream_url = client
+            .direct_stream_url("item1", false, "src1", None)
+            .unwrap();
+        let subtitle = client.subtitle_url("item1", "src1", 6, "srt").unwrap();
+        let (ipc, mut player_events) = MpvIpc::connect(&socket, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (_controls_tx, mut controls) = mpsc::unbounded_channel();
+        let mut session = Session {
+            ipc: &ipc,
+            events: &events_tx,
+            state: PlayerState::default(),
+            reporter: Reporter {
+                client: client.clone(),
+                report: PlaybackReport {
+                    item_id: "item1".into(),
+                    media_source_id: "src1".into(),
+                    play_session_id: None,
+                    position_ticks: 0,
+                    is_paused: false,
+                    is_muted: false,
+                    can_seek: true,
+                    play_method: PlayMethod::DirectPlay,
+                    event_name: None,
+                    failed: false,
+                },
+                started: false,
+                stopped: true, // no Stopped report from Drop in this test
+            },
+            pending_subtitle: Some(subtitle),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            session.run(
+                &stream_url,
+                &mut player_events,
+                &mut controls,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("session did not end")
+        .unwrap();
+        assert!(session.pending_subtitle.is_none());
+        assert_eq!(
+            session.state.end,
+            Some((EndReason::Eof, None)),
+            "end-file seen"
+        );
+
+        let received = fake.await.unwrap();
+        let names: Vec<&str> = received
+            .iter()
+            .map(|(c, _)| c[0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "observe_property",
+                "observe_property",
+                "observe_property",
+                "loadfile",
+                "sub-add"
+            ]
+        );
+        let (sub_add, after_load) = received.last().unwrap();
+        assert!(after_load, "sub-add was sent before file-loaded");
+        let url = sub_add[1].as_str().unwrap();
+        assert!(url.ends_with(&format!(
+            "/Videos/item1/src1/Subtitles/6/0/Stream.srt?api_key={TOKEN}"
+        )));
+        assert_eq!(sub_add[2], "select");
+
+        drop(session);
+        drop(events_tx);
+        let mut seen = Vec::new();
+        while let Some(e) = events_rx.recv().await {
+            seen.push(e);
+        }
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, PlaybackEvent::Started { .. }))
+        );
+        assert!(!format!("{seen:?}").contains(TOKEN));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // --- End-to-end with a fake Jellyfin server and the real mpv -------------
