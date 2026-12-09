@@ -3,7 +3,7 @@
 A terminal client for [Jellyfin](https://jellyfin.org): browse your libraries from the
 keyboard or mouse and play media through `mpv`, with watch progress synced back to the server.
 
-> Status: v0.2.0 — browse, play video and music, queue and autoplay. See [docs/ROADMAP.md](docs/ROADMAP.md) and
+> Status: v0.3.0 — browse, play video and music, queue and autoplay, posters and photos. See [docs/ROADMAP.md](docs/ROADMAP.md) and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Requirements (planned)

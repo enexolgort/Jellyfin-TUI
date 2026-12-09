@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
 ### Added
 - Posters, album covers and photos shown in the terminal: kitty, sixel or
   iTerm2 graphics when the terminal supports them, colored half-blocks otherwise.
