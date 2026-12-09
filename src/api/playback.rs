@@ -106,7 +106,7 @@ impl fmt::Debug for MediaSourceInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MediaStream {
     /// `Video`, `Audio`, `Subtitle`, `EmbeddedImage`, …
@@ -116,8 +116,176 @@ pub struct MediaStream {
     pub codec: Option<String>,
     pub language: Option<String>,
     pub display_title: Option<String>,
+    /// The stream's own title tag, e.g. `Commentary`.
+    pub title: Option<String>,
+    pub channel_layout: Option<String>,
+    pub channels: Option<i32>,
     pub is_default: bool,
+    pub is_forced: bool,
     pub is_external: bool,
+    /// How a subtitle reaches the client (`Embed`, `External`, `Encode`, `Hls`);
+    /// only filled in by PlaybackInfo.
+    pub delivery_method: Option<String>,
+    /// For `External` delivery: a server-relative URL, usually with the token.
+    /// Excluded from `Debug`.
+    pub delivery_url: Option<String>,
+}
+
+impl MediaStream {
+    pub fn is_audio(&self) -> bool {
+        self.stream_type.eq_ignore_ascii_case("Audio")
+    }
+
+    pub fn is_subtitle(&self) -> bool {
+        self.stream_type.eq_ignore_ascii_case("Subtitle")
+    }
+
+    /// Whether the server delivers this subtitle as a separate file.
+    pub fn is_delivered_externally(&self) -> bool {
+        self.delivery_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+    }
+
+    /// Whether the server burns this subtitle into the transcoded video.
+    pub fn is_burned_in(&self) -> bool {
+        self.delivery_method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("Encode"))
+    }
+}
+
+impl fmt::Debug for MediaStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaStream")
+            .field("stream_type", &self.stream_type)
+            .field("index", &self.index)
+            .field("codec", &self.codec)
+            .field("language", &self.language)
+            .field("display_title", &self.display_title)
+            .field("title", &self.title)
+            .field("channel_layout", &self.channel_layout)
+            .field("is_default", &self.is_default)
+            .field("is_forced", &self.is_forced)
+            .field("is_external", &self.is_external)
+            .field("delivery_method", &self.delivery_method)
+            .field(
+                "delivery_url",
+                &self.delivery_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+// --- Track choices ------------------------------------------------------------
+
+/// One audio or subtitle stream the user can pick. Contains no secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Track {
+    /// Jellyfin's stream index (`MediaStream.Index`), as sent in
+    /// `AudioStreamIndex` / `SubtitleStreamIndex`.
+    pub index: i32,
+    /// ISO 639-2 code as reported by the server, e.g. `eng`.
+    pub language: Option<String>,
+    /// The server's display title, e.g. `English - AC3 - 5.1 - Default`.
+    pub display_title: Option<String>,
+    /// The stream's own title tag, e.g. `Commentary`.
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    /// e.g. `5.1`, `stereo` (audio only).
+    pub channel_layout: Option<String>,
+    pub channels: Option<i32>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    /// A separate file next to the video (subtitles, in practice).
+    pub is_external: bool,
+    /// `Embed`, `External`, `Encode`, `Hls` when the server said so.
+    pub delivery_method: Option<String>,
+}
+
+impl From<&MediaStream> for Track {
+    fn from(s: &MediaStream) -> Self {
+        let text = |v: &Option<String>| v.clone().filter(|t| !t.trim().is_empty());
+        Self {
+            index: s.index,
+            language: text(&s.language),
+            display_title: text(&s.display_title),
+            title: text(&s.title),
+            codec: text(&s.codec),
+            channel_layout: text(&s.channel_layout),
+            channels: s.channels,
+            is_default: s.is_default,
+            is_forced: s.is_forced,
+            is_external: s.is_external,
+            delivery_method: text(&s.delivery_method),
+        }
+    }
+}
+
+/// The audio and subtitle streams of an item's default media source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackChoices {
+    /// The media source the streams belong to (the server's first/default one).
+    pub media_source_id: Option<String>,
+    /// Audio streams, ordered by index.
+    pub audio: Vec<Track>,
+    /// Subtitle streams, ordered by index (embedded and external).
+    pub subtitles: Vec<Track>,
+    /// The server's default audio stream, if it named one.
+    pub default_audio_index: Option<i32>,
+    /// The server's default subtitle stream; `-1` or `None` means none.
+    pub default_subtitle_index: Option<i32>,
+}
+
+impl TrackChoices {
+    /// Choices from one media source.
+    pub fn from_source(source: &MediaSourceInfo) -> Self {
+        let pick = |want: fn(&MediaStream) -> bool| {
+            let mut tracks: Vec<Track> = source
+                .media_streams
+                .iter()
+                .filter(|s| want(s))
+                .map(Track::from)
+                .collect();
+            tracks.sort_by_key(|t| t.index);
+            tracks
+        };
+        Self {
+            media_source_id: Some(source.id.clone()).filter(|id| !id.is_empty()),
+            audio: pick(MediaStream::is_audio),
+            subtitles: pick(MediaStream::is_subtitle),
+            default_audio_index: source.default_audio_stream_index,
+            default_subtitle_index: source.default_subtitle_stream_index,
+        }
+    }
+
+    /// Whether there is anything worth asking about: more than one audio
+    /// stream, or any subtitle stream.
+    pub fn has_choice(&self) -> bool {
+        self.audio.len() > 1 || !self.subtitles.is_empty()
+    }
+}
+
+/// `GET /Items/{id}`, only the part we need.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct ItemMediaSources {
+    media_sources: Vec<MediaSourceInfo>,
+}
+
+/// File extension (and output format) for a subtitle codec, as accepted by
+/// Jellyfin's subtitle endpoint, which converts text formats on the fly.
+pub fn subtitle_format(codec: Option<&str>) -> &'static str {
+    match codec.map(str::to_ascii_lowercase).as_deref() {
+        Some("ass") => "ass",
+        Some("ssa") => "ssa",
+        Some("webvtt" | "vtt") => "vtt",
+        Some("ttml") => "ttml",
+        Some("pgs" | "pgssub") => "sup",
+        Some("sub" | "microdvd") => "sub",
+        // subrip, srt, mov_text, unknown: SubRip is the safest conversion target.
+        _ => "srt",
+    }
 }
 
 /// A permissive device profile: mpv plays nearly every container and codec, so
@@ -314,6 +482,30 @@ impl Client {
             .await
     }
 
+    /// The audio and subtitle streams of an item's default (first) media
+    /// source, via `GET /Items/{id}?userId=&fields=MediaSources,MediaStreams`.
+    ///
+    /// This read-only call is used rather than PlaybackInfo: it opens no play
+    /// session or live stream, and it lists every stream of the file. The
+    /// delivery details PlaybackInfo adds depend on the chosen streams anyway
+    /// and are worked out again when playback starts.
+    pub async fn media_streams(&self, user_id: &str, item_id: &str) -> Result<TrackChoices> {
+        let path = format!("Items/{item_id}");
+        let item: ItemMediaSources = self
+            .execute_json(
+                Method::GET,
+                &path,
+                &[("userId", user_id), ("fields", "MediaSources,MediaStreams")],
+                None,
+            )
+            .await?;
+        Ok(item
+            .media_sources
+            .first()
+            .map(TrackChoices::from_source)
+            .unwrap_or_default())
+    }
+
     /// Pick the first source that can be played directly, else the first that
     /// can be transcoded, and build its URL.
     pub fn select_stream(
@@ -388,12 +580,42 @@ impl Client {
     /// Resolve a source's `TranscodingUrl` (relative to the base URL, which may
     /// have a sub-path) and make sure it carries the token.
     pub fn transcoding_stream_url(&self, relative: &str) -> Result<StreamUrl> {
+        self.server_relative_url(relative, "TranscodingUrl")
+    }
+
+    /// Resolve a subtitle's `DeliveryUrl` from PlaybackInfo like a `TranscodingUrl`.
+    pub fn subtitle_delivery_url(&self, relative: &str) -> Result<StreamUrl> {
+        self.server_relative_url(relative, "subtitle DeliveryUrl")
+    }
+
+    /// `/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/0/Stream.{format}?api_key=…`:
+    /// one subtitle stream as a file (the `0` is the start position in ticks).
+    /// Jellyfin converts text subtitles to `format` (`srt`, `ass`, `vtt`, …).
+    /// This is the same URL Jellyfin itself puts into `DeliveryUrl`.
+    pub fn subtitle_url(
+        &self,
+        item_id: &str,
+        media_source_id: &str,
+        index: i32,
+        format: &str,
+    ) -> Result<StreamUrl> {
+        let token = self.token().ok_or_else(|| anyhow!("not logged in"))?;
+        let mut url = self.base.join(&format!(
+            "Videos/{item_id}/{media_source_id}/Subtitles/{index}/0/Stream.{format}"
+        ))?;
+        url.query_pairs_mut().append_pair("api_key", token);
+        Ok(StreamUrl(url))
+    }
+
+    /// Resolve a server-relative URL (the base URL may have a sub-path), refuse
+    /// other hosts, and make sure it carries the token.
+    fn server_relative_url(&self, relative: &str, what: &str) -> Result<StreamUrl> {
         let mut url = self
             .base
             .join(relative.trim_start_matches('/'))
-            .context("invalid TranscodingUrl from the server")?;
+            .with_context(|| format!("invalid {what} from the server"))?;
         if url.origin() != self.base.origin() {
-            bail!("the server returned a TranscodingUrl for another host");
+            bail!("the server returned a {what} for another host");
         }
         let has_key = url.query_pairs().any(|(k, _)| is_secret_param(&k));
         if !has_key {
@@ -647,6 +869,123 @@ mod tests {
             }
             assert!(url.expose().contains(TOKEN) || url.expose().contains("other-secret"));
         }
+    }
+
+    const TRACKS_FIXTURE: &str = include_str!("../../tests/fixtures/playback_item_tracks.json");
+
+    #[test]
+    fn parses_track_choices() {
+        let item: ItemMediaSources = serde_json::from_str(TRACKS_FIXTURE).unwrap();
+        let choices = TrackChoices::from_source(&item.media_sources[0]);
+        assert_eq!(choices.media_source_id.as_deref(), Some("src1"));
+        assert_eq!(choices.default_audio_index, Some(1));
+        assert_eq!(choices.default_subtitle_index, None);
+        // Sorted by index, whatever order the server listed them in.
+        let audio: Vec<i32> = choices.audio.iter().map(|t| t.index).collect();
+        assert_eq!(audio, [1, 2, 3]);
+        let subs: Vec<i32> = choices.subtitles.iter().map(|t| t.index).collect();
+        assert_eq!(subs, [4, 5, 6]);
+        let eng = &choices.audio[0];
+        assert_eq!(eng.language.as_deref(), Some("eng"));
+        assert_eq!(eng.codec.as_deref(), Some("eac3"));
+        assert_eq!(eng.channel_layout.as_deref(), Some("5.1"));
+        assert!(eng.is_default);
+        assert_eq!(choices.audio[2].title.as_deref(), Some("Commentary"));
+        assert!(choices.subtitles[1].is_forced);
+        let external = &choices.subtitles[2];
+        assert!(external.is_external);
+        assert_eq!(external.delivery_method.as_deref(), Some("External"));
+        assert!(choices.has_choice());
+        // The secret DeliveryUrl never shows in Debug output.
+        assert!(!format!("{choices:?}").contains("fixture-secret-key"));
+        assert!(
+            !format!("{:?}", item.media_sources[0].media_streams[6]).contains("fixture-secret")
+        );
+        assert!(
+            item.media_sources[0].media_streams[6]
+                .delivery_url
+                .as_deref()
+                .unwrap()
+                .contains("fixture-secret-key")
+        );
+    }
+
+    #[test]
+    fn no_choice_without_alternatives() {
+        let source = MediaSourceInfo {
+            id: "s".into(),
+            media_streams: vec![MediaStream {
+                stream_type: "Audio".into(),
+                index: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!TrackChoices::from_source(&source).has_choice());
+    }
+
+    #[tokio::test]
+    async fn fetches_media_streams() {
+        use super::super::test_server::{Route, TestServer};
+        let server =
+            TestServer::start(vec![Route::json("GET", "/Items/item1", TRACKS_FIXTURE)]).await;
+        let c = Client::new(&server.url(), "dev").unwrap().with_token(TOKEN);
+        let choices = c.media_streams("u1", "item1").await.unwrap();
+        assert_eq!(choices.audio.len(), 3);
+        assert_eq!(choices.subtitles.len(), 3);
+        let req = server.single_request();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.query_param("userId"), Some("u1"));
+        assert_eq!(req.query_param("fields"), Some("MediaSources,MediaStreams"));
+    }
+
+    #[test]
+    fn builds_external_subtitle_url() {
+        let c = client("https://media.example.com/jellyfin");
+        let url = c.subtitle_url("item1", "src1", 6, "srt").unwrap();
+        let parsed = Url::parse(url.expose()).unwrap();
+        assert_eq!(
+            parsed.path(),
+            "/jellyfin/Videos/item1/src1/Subtitles/6/0/Stream.srt"
+        );
+        assert!(
+            parsed
+                .query_pairs()
+                .any(|(k, v)| k == "api_key" && v == TOKEN)
+        );
+        for shown in [format!("{url}"), format!("{url:?}")] {
+            assert!(!shown.contains(TOKEN), "{shown}");
+            assert!(shown.contains("REDACTED"), "{shown}");
+        }
+        // The server's DeliveryUrl keeps its own key and stays on the server.
+        let delivered = c
+            .subtitle_delivery_url("/Videos/item1/src1/Subtitles/6/0/Stream.srt?ApiKey=k")
+            .unwrap();
+        assert_eq!(
+            Url::parse(delivered.expose()).unwrap().path(),
+            "/jellyfin/Videos/item1/src1/Subtitles/6/0/Stream.srt"
+        );
+        assert!(!delivered.expose().contains(TOKEN));
+        assert!(
+            c.subtitle_delivery_url("https://evil.example/x.srt")
+                .is_err()
+        );
+        assert!(
+            Client::new("http://h", "d")
+                .unwrap()
+                .subtitle_url("i", "s", 1, "srt")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn subtitle_formats() {
+        assert_eq!(subtitle_format(Some("subrip")), "srt");
+        assert_eq!(subtitle_format(Some("ASS")), "ass");
+        assert_eq!(subtitle_format(Some("webvtt")), "vtt");
+        assert_eq!(subtitle_format(Some("mov_text")), "srt");
+        assert_eq!(subtitle_format(Some("PGSSUB")), "sup");
+        assert_eq!(subtitle_format(None), "srt");
     }
 
     #[test]

@@ -166,6 +166,9 @@ pub enum MpvCommand {
     /// Open a URL. Sent over the private socket instead of the command line,
     /// where other local users could read the token (`ps`, `/proc/*/cmdline`).
     LoadFile(SecretUrl),
+    /// Add an external subtitle file and select it (`sub-add <url> select`).
+    /// Only valid once a file is loaded. The URL contains the token.
+    SubAdd(SecretUrl),
     SetPause(bool),
     CyclePause,
     Seek {
@@ -181,6 +184,7 @@ impl MpvCommand {
         match self {
             MpvCommand::ObserveProperty { id, name } => json!(["observe_property", id, name]),
             MpvCommand::LoadFile(url) => json!(["loadfile", url.0, "replace"]),
+            MpvCommand::SubAdd(url) => json!(["sub-add", url.0, "select"]),
             MpvCommand::SetPause(p) => json!(["set_property", "pause", p]),
             MpvCommand::CyclePause => json!(["cycle", "pause"]),
             MpvCommand::Seek { seconds, mode } => {
@@ -332,6 +336,14 @@ impl MpvIpc {
     /// Start playing `url` (secret: contains the token).
     pub async fn load_file(&self, url: &str) -> Result<()> {
         self.request(MpvCommand::LoadFile(SecretUrl(url.to_string())))
+            .await
+            .map(drop)
+    }
+
+    /// Add and select an external subtitle (secret: contains the token).
+    /// Call after the file is loaded.
+    pub async fn sub_add(&self, url: &str) -> Result<()> {
+        self.request(MpvCommand::SubAdd(SecretUrl(url.to_string())))
             .await
             .map(drop)
     }
@@ -583,5 +595,17 @@ mod tests {
                 .contains(r#"["loadfile","http://h/v?api_key=secret","replace"]"#)
         );
         assert!(!format!("{cmd:?}").contains("secret"));
+    }
+
+    #[test]
+    fn sub_add_is_sent_but_never_debug_printed() {
+        let cmd = MpvCommand::SubAdd(SecretUrl("http://h/s.srt?api_key=secret".into()));
+        assert!(
+            cmd.to_line(1)
+                .contains(r#"["sub-add","http://h/s.srt?api_key=secret","select"]"#)
+        );
+        assert!(!format!("{cmd:?}").contains("secret"));
+        // Error messages only name the command.
+        assert_eq!(cmd.args()[0], "sub-add");
     }
 }
