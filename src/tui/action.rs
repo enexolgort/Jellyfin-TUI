@@ -5,6 +5,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Play,
+    /// Only shown when the item has a resume position.
+    FromStart,
     Tracks,
     MarkPlayed,
     Favorite,
@@ -12,8 +14,9 @@ pub enum Button {
 
 impl Button {
     /// Action-bar order, which is also the `Tab` focus order after the list.
-    pub const ALL: [Button; 4] = [
+    pub const ALL: [Button; 5] = [
         Button::Play,
+        Button::FromStart,
         Button::Tracks,
         Button::MarkPlayed,
         Button::Favorite,
@@ -23,6 +26,7 @@ impl Button {
     pub fn action(self) -> Action {
         match self {
             Button::Play => Action::Play,
+            Button::FromStart => Action::PlayFromStart,
             Button::Tracks => Action::ChooseTracks,
             Button::MarkPlayed => Action::TogglePlayed,
             Button::Favorite => Action::ToggleFavorite,
@@ -39,6 +43,8 @@ pub enum PlayerButton {
     SeekForward,
     Stop,
     Next,
+    Shuffle,
+    Repeat,
 }
 
 /// Seconds moved by the seek buttons and `[` / `]`.
@@ -46,13 +52,15 @@ pub const SEEK_STEP: i32 = 10;
 
 impl PlayerButton {
     /// Player-bar order, which is also its `Tab` focus order.
-    pub const ALL: [PlayerButton; 6] = [
+    pub const ALL: [PlayerButton; 8] = [
         PlayerButton::Previous,
         PlayerButton::SeekBack,
         PlayerButton::PlayPause,
         PlayerButton::SeekForward,
         PlayerButton::Stop,
         PlayerButton::Next,
+        PlayerButton::Shuffle,
+        PlayerButton::Repeat,
     ];
 
     /// The action a press of this button performs (same as its shortcut key).
@@ -64,6 +72,8 @@ impl PlayerButton {
             PlayerButton::SeekForward => Action::SeekBy(SEEK_STEP),
             PlayerButton::Stop => Action::Stop,
             PlayerButton::Next => Action::Next,
+            PlayerButton::Shuffle => Action::ToggleShuffle,
+            PlayerButton::Repeat => Action::CycleRepeat,
         }
     }
 }
@@ -109,11 +119,11 @@ pub enum Focus {
 }
 
 impl Focus {
-    /// `Tab` order: the list pane, each action-bar button, then the player bar
-    /// buttons when the player bar is shown.
-    pub fn order(player_shown: bool) -> Vec<Focus> {
+    /// `Tab` order: the list pane, each visible action-bar button, then the player
+    /// bar buttons when the player bar is shown.
+    pub fn order(buttons: &[Button], player_shown: bool) -> Vec<Focus> {
         let mut order = vec![Focus::List];
-        order.extend(Button::ALL.map(Focus::Button));
+        order.extend(buttons.iter().copied().map(Focus::Button));
         if player_shown {
             order.extend(PlayerButton::ALL.map(Focus::Player));
         }
@@ -140,6 +150,8 @@ pub enum Action {
     /// Activate the focused element (list → Open, button → press it).
     Activate,
     Play,
+    /// Play ignoring the resume position.
+    PlayFromStart,
     TogglePlayed,
     ToggleFavorite,
     /// Player: pause / resume.
@@ -148,6 +160,10 @@ pub enum Action {
     SeekBy(i32),
     /// Player: seek to a point of the item, in thousandths (click on the progress bar).
     SeekToPermille(u16),
+    /// Shuffle the queue / restore its order.
+    ToggleShuffle,
+    /// Repeat: off → all → one → off.
+    CycleRepeat,
     /// Player: stop and clear the queue.
     Stop,
     /// Player: skip to the next item in the queue.

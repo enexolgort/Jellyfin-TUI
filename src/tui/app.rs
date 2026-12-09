@@ -216,6 +216,51 @@ enum AfterStop {
     Replace,
 }
 
+/// Repeat mode of the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// Start the queue over when it ends.
+    All,
+    /// Play the same item again.
+    One,
+}
+
+impl Repeat {
+    fn next(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Repeat::Off => "off",
+            Repeat::All => "all",
+            Repeat::One => "one",
+        }
+    }
+}
+
+/// The saved position to resume `item` from, if any (seconds).
+pub fn resume_seconds(item: &BaseItem) -> Option<f64> {
+    item.user_data
+        .as_ref()
+        .filter(|d| !d.played && d.playback_position_ticks > 0)
+        .map(|d| d.playback_position_ticks as f64 / TICKS_PER_SECOND as f64)
+}
+
+/// `item` without its resume position, so it plays from the start.
+fn from_start(mut item: BaseItem) -> BaseItem {
+    if let Some(data) = item.user_data.as_mut() {
+        data.playback_position_ticks = 0;
+    }
+    item
+}
+
 /// Seconds into an item after which Previous restarts it instead of going back.
 const RESTART_THRESHOLD: f64 = 5.0;
 
@@ -435,6 +480,12 @@ pub struct App {
     tracks_request: Option<(BaseItem, Vec<BaseItem>)>,
     /// Play the next item of the queue (or the next episode) when one ends.
     pub autoplay: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    /// The queue in its original order while shuffled.
+    unshuffled: Option<Vec<BaseItem>>,
+    /// Pseudo-random state for shuffling (xorshift).
+    rng: u64,
     /// Posters, covers and photos.
     pub images: Images,
     /// The full-screen photo viewer is open (it shows the selected item).
@@ -465,6 +516,13 @@ impl App {
             after_stop: None,
             pending: None,
             autoplay: true,
+            shuffle: false,
+            repeat: Repeat::Off,
+            unshuffled: None,
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+                | 1,
             images: Images::new(None),
             viewer: false,
             search: None,
@@ -746,7 +804,13 @@ impl App {
             Action::Open => self.open(),
             Action::Activate => match self.focus {
                 Focus::List => self.open(),
-                Focus::Button(b) => self.handle_action(b.action()),
+                Focus::Button(b) if self.visible_buttons().contains(&b) => {
+                    self.handle_action(b.action())
+                }
+                Focus::Button(_) => {
+                    self.focus = Focus::List;
+                    self.open()
+                }
                 Focus::Player(b) => self.handle_action(b.action()),
             },
             Action::Up => self.move_by(-1),
@@ -781,6 +845,18 @@ impl App {
             }
             Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
             Action::ChooseTracks => self.choose_tracks(),
+            Action::PlayFromStart => self.play_with(true),
+            Action::ToggleShuffle => {
+                self.set_shuffle(!self.shuffle);
+                let state = if self.shuffle { "on" } else { "off" };
+                self.info(format!("Shuffle {state}"));
+                Vec::new()
+            }
+            Action::CycleRepeat => {
+                self.repeat = self.repeat.next();
+                self.info(format!("Repeat: {}", self.repeat.label()));
+                Vec::new()
+            }
             Action::Search => {
                 self.search = Some(String::new());
                 self.status = None;
@@ -838,6 +914,11 @@ impl App {
     /// (album tracks, episodes) are queued. Playing a container plays all of it.
     /// Photos open in the photo viewer.
     fn play(&mut self) -> Vec<Effect> {
+        self.play_with(false)
+    }
+
+    /// Like [`App::play`]; `restart` ignores the resume position.
+    fn play_with(&mut self, restart: bool) -> Vec<Effect> {
         let Some(item) = self.selected_item().cloned() else {
             self.info("Nothing selected");
             return Vec::new();
@@ -871,7 +952,50 @@ impl App {
             };
         }
         let queue = self.queue_after(&item);
+        let item = if restart { from_start(item) } else { item };
         self.begin(item, queue, None)
+    }
+
+    /// The action-bar buttons for the selected item ("From start" only when resumable).
+    pub fn visible_buttons(&self) -> Vec<Button> {
+        let resumable = self.selected_item().and_then(resume_seconds).is_some();
+        Button::ALL
+            .into_iter()
+            .filter(|b| *b != Button::FromStart || resumable)
+            .collect()
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn shuffle_queue(&mut self) {
+        for i in (1..self.queue.len()).rev() {
+            let j = (self.next_random() % (i as u64 + 1)) as usize;
+            self.queue.swap(i, j);
+        }
+    }
+
+    /// Turn shuffle on (shuffling what is queued) or off (restoring the order).
+    fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        if on {
+            self.unshuffled = Some(self.queue.clone());
+            self.shuffle_queue();
+        } else if let Some(original) = self.unshuffled.take() {
+            let remaining: std::collections::HashSet<String> =
+                self.queue.iter().map(|i| i.id.clone()).collect();
+            self.queue = original
+                .into_iter()
+                .filter(|i| remaining.contains(&i.id))
+                .collect();
+        }
     }
 
     /// Items of the same kind listed after `item` that should play after it.
@@ -916,6 +1040,9 @@ impl App {
         }
         self.history.clear();
         self.queue = queue;
+        if self.shuffle {
+            self.set_shuffle(true);
+        }
         self.start_item(item, tracks)
     }
 
@@ -1069,8 +1196,20 @@ impl App {
                 }
                 None => Vec::new(),
             },
-            // Ended by itself: continue only if it played to the end.
-            None if outcome.reached_end && outcome.error.is_none() && self.autoplay => {
+            // Ended by itself: repeat it, or continue, only if it played to the end.
+            None if outcome.reached_end
+                && outcome.error.is_none()
+                && self.repeat == Repeat::One =>
+            {
+                match finished {
+                    Some(item) => self.start_item(from_start(item), None),
+                    None => Vec::new(),
+                }
+            }
+            None if outcome.reached_end
+                && outcome.error.is_none()
+                && (self.autoplay || self.repeat == Repeat::All) =>
+            {
                 self.advance(finished)
             }
             // Stop button, mpv closed by the user, or an error.
@@ -1086,6 +1225,13 @@ impl App {
     fn advance(&mut self, finished: Option<BaseItem>) -> Vec<Effect> {
         if let Some(f) = &finished {
             self.history.push(f.clone());
+        }
+        if self.queue.is_empty() && self.repeat == Repeat::All && self.history.len() > 1 {
+            // start the queue over (reshuffled if shuffle is on)
+            self.queue = self.history.drain(..).map(from_start).collect();
+            if self.shuffle {
+                self.set_shuffle(true);
+            }
         }
         if !self.queue.is_empty() {
             let next = self.queue.remove(0);
@@ -1392,7 +1538,7 @@ impl App {
     }
 
     fn cycle_focus(&mut self, step: isize) -> Vec<Effect> {
-        let order = Focus::order(self.now_playing.is_some());
+        let order = Focus::order(&self.visible_buttons(), self.now_playing.is_some());
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
         let n = order.len() as isize;
         self.focus = order[(i + step).rem_euclid(n) as usize];
@@ -2271,5 +2417,92 @@ pub mod tests {
         // folders have no tracks
         let mut app = started();
         assert!(app.handle_action(Action::ChooseTracks).is_empty());
+    }
+
+    fn resumable(mut item: BaseItem, seconds: i64) -> BaseItem {
+        item.user_data = Some(UserItemData {
+            playback_position_ticks: seconds * TICKS_PER_SECOND,
+            ..Default::default()
+        });
+        item
+    }
+
+    fn played_item(effects: &[Effect]) -> &BaseItem {
+        match effects {
+            [Effect::Play { item, .. }] => item,
+            other => panic!("expected one Play, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_start_ignores_the_resume_position() {
+        let mut app = showing(vec![resumable(movie(1), 600), movie(2)]);
+        assert!(app.visible_buttons().contains(&Button::FromStart));
+        let fx = app.handle_action(Action::PlayFromStart);
+        let item = played_item(&fx);
+        assert_eq!(item.user_data.as_ref().unwrap().playback_position_ticks, 0);
+        assert!(app.status.as_ref().unwrap().text.starts_with("Starting"));
+
+        // not resumable: no From start button, and Tab skips it
+        app.handle_action(Action::Stop);
+        ended(&mut app, "m1", false);
+        app.handle_action(Action::Down);
+        assert!(!app.visible_buttons().contains(&Button::FromStart));
+        app.handle_action(Action::FocusNext);
+        app.handle_action(Action::FocusNext);
+        assert_eq!(app.focus, Focus::Button(Button::Tracks));
+    }
+
+    #[test]
+    fn shuffle_keeps_every_item_and_restores_the_order() {
+        let mut app = showing((0..10).map(track).collect());
+        app.rng = 42;
+        app.handle_action(Action::Play);
+        let original: Vec<String> = app.queue.iter().map(|i| i.id.clone()).collect();
+        app.handle_action(Action::ToggleShuffle);
+        assert!(app.shuffle);
+        let mut shuffled: Vec<String> = app.queue.iter().map(|i| i.id.clone()).collect();
+        assert_ne!(shuffled, original, "order changed");
+        shuffled.sort();
+        let mut sorted = original.clone();
+        sorted.sort();
+        assert_eq!(shuffled, sorted, "same items");
+
+        // one item plays, then shuffle off: original order of what is left
+        let next = app.queue[0].id.clone();
+        ended(&mut app, "t0", true);
+        app.handle_action(Action::ToggleShuffle);
+        let left: Vec<String> = app.queue.iter().map(|i| i.id.clone()).collect();
+        let expected: Vec<String> = original.into_iter().filter(|id| *id != next).collect();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn repeat_one_and_all() {
+        let mut app = showing((0..2).map(track).collect());
+        app.handle_action(Action::Play);
+        assert_eq!(app.repeat, Repeat::Off);
+        app.handle_action(Action::CycleRepeat);
+        app.handle_action(Action::CycleRepeat);
+        assert_eq!(app.repeat, Repeat::One);
+        assert_eq!(
+            played_id(&ended(&mut app, "t0", true)),
+            "t0",
+            "same track again"
+        );
+
+        app.handle_action(Action::CycleRepeat);
+        app.handle_action(Action::CycleRepeat);
+        assert_eq!(app.repeat, Repeat::All);
+        assert_eq!(played_id(&ended(&mut app, "t0", true)), "t1");
+        // end of the queue: back to the first track
+        assert_eq!(played_id(&ended(&mut app, "t1", true)), "t0");
+        assert_eq!(app.queue.len(), 1);
+
+        // repeat all works even with autoplay off; Stop still stops
+        app.autoplay = false;
+        assert_eq!(played_id(&ended(&mut app, "t0", true)), "t1");
+        app.handle_action(Action::Stop);
+        assert!(ended(&mut app, "t1", false).is_empty());
     }
 }
