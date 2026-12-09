@@ -16,6 +16,7 @@ pub mod hit;
 pub mod images;
 pub mod input;
 pub mod terminal;
+pub mod tracks;
 pub mod ui;
 
 use crate::api::Client;
