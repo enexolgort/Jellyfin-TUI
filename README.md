@@ -32,6 +32,30 @@ images = true     # posters, covers and photos in the terminal
 
 Before committing: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
 
+## Install with Nix
+
+The repo is a flake (`mpv` is bundled onto the program's `PATH`). Try it without installing:
+
+```
+nix run git+file:///path/to/jellyfin-tui -- login
+nix build git+file:///path/to/jellyfin-tui   # binary in ./result/bin/jellyfin-tui
+```
+
+To install it from your own NixOS or home-manager flake, add the input and the package
+yourself:
+
+```nix
+# flake.nix
+inputs.jellyfin-tui.url = "git+file:///path/to/jellyfin-tui";
+
+# NixOS module
+environment.systemPackages = [ inputs.jellyfin-tui.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+# or home-manager
+home.packages = [ inputs.jellyfin-tui.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+```
+
+`nix develop` opens a shell with cargo, rustc, rustfmt, clippy, rust-analyzer and mpv.
+
 ## Contributing
 
 - Versioning follows [Semantic Versioning](https://semver.org); releases are git tags `vX.Y.Z`.
