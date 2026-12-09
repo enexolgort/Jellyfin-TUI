@@ -79,6 +79,18 @@ pub struct BaseItem {
     /// Music: album name and album artist.
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    /// Image type (`Primary`, `Backdrop`…) → cache tag. Needs `enableImageTypes`.
+    pub image_tags: Option<std::collections::HashMap<String, String>>,
+}
+
+impl BaseItem {
+    /// Whether the item has its own primary image (poster, cover, photo).
+    pub fn has_primary_image(&self) -> bool {
+        self.image_tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains_key("Primary"))
+            || self.item_type.as_deref() == Some("Photo")
+    }
 }
 
 /// Per-user state of an item.
