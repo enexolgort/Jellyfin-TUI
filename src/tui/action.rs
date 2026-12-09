@@ -23,6 +23,44 @@ impl Button {
     }
 }
 
+/// A button in the player bar (shown while something plays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerButton {
+    Previous,
+    SeekBack,
+    PlayPause,
+    SeekForward,
+    Stop,
+    Next,
+}
+
+/// Seconds moved by the seek buttons and `[` / `]`.
+pub const SEEK_STEP: i32 = 10;
+
+impl PlayerButton {
+    /// Player-bar order, which is also its `Tab` focus order.
+    pub const ALL: [PlayerButton; 6] = [
+        PlayerButton::Previous,
+        PlayerButton::SeekBack,
+        PlayerButton::PlayPause,
+        PlayerButton::SeekForward,
+        PlayerButton::Stop,
+        PlayerButton::Next,
+    ];
+
+    /// The action a press of this button performs (same as its shortcut key).
+    pub fn action(self) -> Action {
+        match self {
+            PlayerButton::Previous => Action::Previous,
+            PlayerButton::SeekBack => Action::SeekBy(-SEEK_STEP),
+            PlayerButton::PlayPause => Action::TogglePause,
+            PlayerButton::SeekForward => Action::SeekBy(SEEK_STEP),
+            PlayerButton::Stop => Action::Stop,
+            PlayerButton::Next => Action::Next,
+        }
+    }
+}
+
 /// A scrollable region of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -35,16 +73,20 @@ pub enum Pane {
 pub enum Focus {
     List,
     Button(Button),
+    Player(PlayerButton),
 }
 
 impl Focus {
-    /// `Tab` order: the list pane, then each action-bar button.
-    pub const ORDER: [Focus; 4] = [
-        Focus::List,
-        Focus::Button(Button::Play),
-        Focus::Button(Button::MarkPlayed),
-        Focus::Button(Button::Favorite),
-    ];
+    /// `Tab` order: the list pane, each action-bar button, then the player bar
+    /// buttons when the player bar is shown.
+    pub fn order(player_shown: bool) -> Vec<Focus> {
+        let mut order = vec![Focus::List];
+        order.extend(Button::ALL.map(Focus::Button));
+        if player_shown {
+            order.extend(PlayerButton::ALL.map(Focus::Player));
+        }
+        order
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +110,20 @@ pub enum Action {
     Play,
     TogglePlayed,
     ToggleFavorite,
+    /// Player: pause / resume.
+    TogglePause,
+    /// Player: seek by this many seconds (negative = back).
+    SeekBy(i32),
+    /// Player: seek to a point of the item, in thousandths (click on the progress bar).
+    SeekToPermille(u16),
+    /// Player: stop and clear the queue.
+    Stop,
+    /// Player: skip to the next item in the queue.
+    Next,
+    /// Player: restart the item, or go to the previous one if near its start.
+    Previous,
+    /// Focus and press a player-bar button (mouse click).
+    PressPlayer(PlayerButton),
     /// Reload the current list.
     Refresh,
     Help,

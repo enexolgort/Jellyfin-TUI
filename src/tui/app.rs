@@ -6,7 +6,7 @@ use super::hit::HitMap;
 use super::input::Target;
 use crate::api::items::PAGE_SIZE;
 use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
-use crate::player::{PlaybackEvent, PlaybackOutcome};
+use crate::player::{PlaybackEvent, PlaybackOutcome, PlayerControl};
 
 /// Start loading the next page when the selection is this close to the end.
 pub const LOAD_AHEAD: usize = 20;
@@ -27,12 +27,22 @@ pub enum Source {
         series_id: String,
         season_id: String,
     },
+    /// Tracks of a music album, in disc/track order.
+    Tracks { album_id: String },
+    /// Albums of a music artist.
+    ArtistAlbums { artist_id: String },
 }
 
 impl Source {
     /// Whether the endpoint is fetched page by page.
     pub fn paginated(&self) -> bool {
-        matches!(self, Source::Children { .. } | Source::Episodes { .. })
+        matches!(
+            self,
+            Source::Children { .. }
+                | Source::Episodes { .. }
+                | Source::Tracks { .. }
+                | Source::ArtistAlbums { .. }
+        )
     }
 
     /// Where opening `item` leads, if it is a container. `parent` is the source of the
@@ -42,6 +52,12 @@ impl Source {
         match kind {
             "Series" => Some(Source::Seasons {
                 series_id: item.id.clone(),
+            }),
+            "MusicAlbum" => Some(Source::Tracks {
+                album_id: item.id.clone(),
+            }),
+            "MusicArtist" => Some(Source::ArtistAlbums {
+                artist_id: item.id.clone(),
             }),
             "Season" => {
                 let series_id = item.series_id.clone().or_else(|| match parent {
@@ -142,11 +158,75 @@ pub enum Effect {
     },
     /// Play an item in mpv (resuming where the user left off).
     Play { item: Box<BaseItem> },
+    /// Send a command to the running player.
+    Control(PlayerControl),
+    /// Look up the episode after `episode_id` (autoplay across seasons).
+    NextEpisode {
+        series_id: String,
+        episode_id: String,
+    },
+    /// Load every item of `source` and play them in order (an album, a season…).
+    FetchQueue { source: Source },
+}
+
+/// What to do when the current playback ends because we stopped it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterStop {
+    /// Stop: clear the queue.
+    Halt,
+    Next,
+    Previous,
+    /// Start `App::pending` (the user played something else).
+    Replace,
+}
+
+/// Seconds into an item after which Previous restarts it instead of going back.
+const RESTART_THRESHOLD: f64 = 5.0;
+
+/// Audio plays without a window; mpv is controlled from the TUI only.
+pub fn is_audio(item: &BaseItem) -> bool {
+    item.media_type.as_deref() == Some("Audio") || item.item_type.as_deref() == Some("Audio")
+}
+
+/// Items of the same kind autoplay one after another.
+fn queue_kind(item: &BaseItem) -> Option<&'static str> {
+    if is_audio(item) {
+        Some("Audio")
+    } else if item.item_type.as_deref() == Some("Episode") {
+        Some("Episode")
+    } else {
+        None
+    }
+}
+
+/// `Show · S1E2 · Name`, `Track — Artist`, or the name.
+pub fn display_title(item: &BaseItem) -> String {
+    match item.item_type.as_deref() {
+        Some("Episode") => {
+            let series = item.series_name.as_deref().unwrap_or_default();
+            let code = match (item.parent_index_number, item.index_number) {
+                (Some(s), Some(e)) => format!(" · S{s}E{e}"),
+                (None, Some(e)) => format!(" · E{e}"),
+                _ => String::new(),
+            };
+            if series.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{series}{code} · {}", item.name)
+            }
+        }
+        _ if is_audio(item) => match item.album_artist.as_deref() {
+            Some(artist) if !artist.is_empty() => format!("{} — {artist}", item.name),
+            _ => item.name.clone(),
+        },
+        _ => item.name.clone(),
+    }
 }
 
 /// What is playing in mpv right now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NowPlaying {
+    pub item: BaseItem,
     pub item_id: String,
     pub title: String,
     /// Seconds.
@@ -187,6 +267,8 @@ pub enum AppEvent {
         result: Result<UserItemData, String>,
     },
     Playback(PlaybackEvent),
+    NextEpisode(Result<Option<Box<BaseItem>>, String>),
+    Queue(Result<Vec<BaseItem>, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +297,14 @@ pub struct App {
     pub details_scroll: u16,
     /// Set while mpv is playing something.
     pub now_playing: Option<NowPlaying>,
+    /// Items that play after the current one.
+    pub queue: Vec<BaseItem>,
+    /// Items played before the current one in this queue (for Previous).
+    history: Vec<BaseItem>,
+    after_stop: Option<AfterStop>,
+    pending: Option<(BaseItem, Vec<BaseItem>)>,
+    /// Play the next item of the queue (or the next episode) when one ends.
+    pub autoplay: bool,
     /// Clickable regions from the last render.
     pub hits: HitMap<Target>,
     /// Visible list rows in the last render (for PageUp/PageDown).
@@ -234,6 +324,11 @@ impl App {
             should_quit: false,
             details_scroll: 0,
             now_playing: None,
+            queue: Vec::new(),
+            history: Vec::new(),
+            after_stop: None,
+            pending: None,
+            autoplay: true,
             hits: HitMap::default(),
             list_height: 10,
             next_id: 0,
@@ -320,9 +415,40 @@ impl App {
     pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
             AppEvent::Playback(event) => {
-                self.on_playback(event);
-                Vec::new()
+                let effects = self.on_playback(event);
+                if self.now_playing.is_none() && matches!(self.focus, Focus::Player(_)) {
+                    self.focus = Focus::List; // the player bar is gone
+                }
+                effects
             }
+            AppEvent::NextEpisode(result) => match result {
+                Ok(Some(episode)) if self.now_playing.is_none() => self.start_item(*episode),
+                Ok(Some(_)) => Vec::new(), // the user started something else meanwhile
+                Ok(None) => {
+                    self.info("No more episodes");
+                    Vec::new()
+                }
+                Err(e) => {
+                    self.error(format!("Could not find the next episode: {e}"));
+                    Vec::new()
+                }
+            },
+            AppEvent::Queue(result) => match result {
+                Ok(items) => {
+                    let mut items = items.into_iter().filter(|i| !is_container(i));
+                    match items.next() {
+                        Some(first) => self.begin(first, items.collect()),
+                        None => {
+                            self.info("Nothing to play in there");
+                            Vec::new()
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.error(format!("Could not load the items to play: {e}"));
+                    Vec::new()
+                }
+            },
             AppEvent::UserData {
                 item_id,
                 change,
@@ -426,6 +552,7 @@ impl App {
             Action::Activate => match self.focus {
                 Focus::List => self.open(),
                 Focus::Button(b) => self.handle_action(b.action()),
+                Focus::Player(b) => self.handle_action(b.action()),
             },
             Action::Up => self.move_by(-1),
             Action::Down => self.move_by(1),
@@ -453,6 +580,37 @@ impl App {
                 self.focus = Focus::Button(b);
                 self.handle_action(b.action())
             }
+            Action::PressPlayer(b) => {
+                self.focus = Focus::Player(b);
+                self.handle_action(b.action())
+            }
+            Action::TogglePause => self.control(PlayerControl::TogglePause),
+            Action::SeekBy(seconds) => self.control(PlayerControl::Seek {
+                seconds: seconds as f64,
+                relative: true,
+            }),
+            Action::SeekToPermille(p) => {
+                match self.now_playing.as_ref().and_then(|np| np.duration) {
+                    Some(d) => self.control(PlayerControl::Seek {
+                        seconds: d * f64::from(p.min(1000)) / 1000.0,
+                        relative: false,
+                    }),
+                    None => Vec::new(),
+                }
+            }
+            Action::Stop => self.stop_with(AfterStop::Halt),
+            Action::Next => self.stop_with(AfterStop::Next),
+            Action::Previous => {
+                let position = self.now_playing.as_ref().map_or(0.0, |np| np.position);
+                if position > RESTART_THRESHOLD || self.history.is_empty() {
+                    self.control(PlayerControl::Seek {
+                        seconds: 0.0,
+                        relative: false,
+                    })
+                } else {
+                    self.stop_with(AfterStop::Previous)
+                }
+            }
             Action::ScrollUp(Pane::List) => self.move_by(-(WHEEL_STEP as isize)),
             Action::ScrollDown(Pane::List) => self.move_by(WHEEL_STEP as isize),
             Action::ScrollUp(Pane::Details) => {
@@ -474,59 +632,114 @@ impl App {
 
     // --- library actions (backends arrive in later milestones) -----------------
 
-    /// Play the selected item in mpv (resuming), unless something is already playing.
+    /// Play the selected item in mpv (resuming). Items of the same kind listed after it
+    /// (album tracks, episodes) are queued. Playing a container plays all of it.
     fn play(&mut self) -> Vec<Effect> {
         let Some(item) = self.selected_item().cloned() else {
             self.info("Nothing selected");
             return Vec::new();
         };
-        if let Some(np) = &self.now_playing {
-            let msg = format!(
-                "Already playing “{}”: quit mpv (q in its window) first",
-                np.title
+        if is_container(&item) {
+            let parent = self.level().map(|l| l.source.clone());
+            let source = parent.and_then(|p| Source::for_item(&item, &p));
+            let playable = matches!(
+                (&source, item.item_type.as_deref()),
+                (Some(Source::Tracks { .. } | Source::Episodes { .. }), _)
+                    | (Some(Source::Children { .. }), Some("Playlist"))
             );
-            self.info(msg);
-            return Vec::new();
+            return match source {
+                Some(source) if playable => {
+                    self.info(format!("Loading “{}”…", item.name));
+                    vec![Effect::FetchQueue { source }]
+                }
+                _ => {
+                    self.info("Open it (Enter) and choose something to play");
+                    Vec::new()
+                }
+            };
         }
-        if item.is_folder == Some(true) {
-            self.info("Open it (Enter) and choose something to play");
-            return Vec::new();
+        let queue = match (queue_kind(&item), self.level()) {
+            (Some(kind), Some(level)) => level
+                .items
+                .iter()
+                .skip(level.selected + 1)
+                .filter(|i| !is_container(i) && queue_kind(i) == Some(kind))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.begin(item, queue)
+    }
+
+    /// Start a new queue: `item` now, then `queue`. Replaces what is playing.
+    fn begin(&mut self, item: BaseItem, queue: Vec<BaseItem>) -> Vec<Effect> {
+        if self.now_playing.is_some() {
+            self.pending = Some((item, queue));
+            return self.stop_with(AfterStop::Replace);
         }
+        self.history.clear();
+        self.queue = queue;
+        self.start_item(item)
+    }
+
+    /// Launch `item` in the player.
+    fn start_item(&mut self, item: BaseItem) -> Vec<Effect> {
         let resume = item
             .user_data
             .as_ref()
+            .filter(|d| !d.played)
             .map_or(0, |d| d.playback_position_ticks);
+        let title = display_title(&item);
+        self.info(if resume > 0 {
+            format!(
+                "Resuming “{title}” at {}…",
+                format_time(resume as f64 / TICKS_PER_SECOND as f64)
+            )
+        } else {
+            format!("Starting “{title}”…")
+        });
         self.now_playing = Some(NowPlaying {
             item_id: item.id.clone(),
-            title: item.name.clone(),
+            title,
             position: resume as f64 / TICKS_PER_SECOND as f64,
             duration: item
                 .run_time_ticks
                 .map(|t| t as f64 / TICKS_PER_SECOND as f64),
             paused: false,
-        });
-        self.info(if resume > 0 {
-            format!(
-                "Resuming “{}” at {}…",
-                item.name,
-                format_time(resume as f64 / TICKS_PER_SECOND as f64)
-            )
-        } else {
-            format!("Starting “{}”…", item.name)
+            item: item.clone(),
         });
         vec![Effect::Play {
             item: Box::new(item),
         }]
     }
 
-    fn on_playback(&mut self, event: PlaybackEvent) {
+    /// Send a command to the player, if something plays.
+    fn control(&mut self, control: PlayerControl) -> Vec<Effect> {
+        if self.now_playing.is_none() {
+            self.info("Nothing is playing");
+            return Vec::new();
+        }
+        vec![Effect::Control(control)]
+    }
+
+    /// Stop the player; `after` decides what happens when it has stopped.
+    fn stop_with(&mut self, after: AfterStop) -> Vec<Effect> {
+        if self.now_playing.is_none() {
+            self.info("Nothing is playing");
+            return Vec::new();
+        }
+        self.after_stop = Some(after);
+        vec![Effect::Control(PlayerControl::Stop)]
+    }
+
+    fn on_playback(&mut self, event: PlaybackEvent) -> Vec<Effect> {
         match event {
             PlaybackEvent::Starting { .. } => {}
             PlaybackEvent::Started { duration } => {
                 if let Some(np) = &mut self.now_playing {
                     np.duration = duration.or(np.duration);
                 }
-                self.status = None; // the now-playing line takes over
+                self.status = None; // the player bar takes over
             }
             PlaybackEvent::Position {
                 position,
@@ -550,19 +763,30 @@ impl App {
                 }
             }
             PlaybackEvent::Warning(w) => self.error(format!("Playback: {w}")),
-            PlaybackEvent::Finished(outcome) => self.on_playback_finished(outcome),
+            PlaybackEvent::Finished(outcome) => return self.on_playback_finished(outcome),
             PlaybackEvent::Failed(e) => {
-                self.now_playing = None;
-                self.error(format!("Playback failed: {e}"));
+                let title = self.now_playing.take().map(|np| np.title);
+                self.error(format!(
+                    "Playback of “{}” failed: {e}",
+                    title.as_deref().unwrap_or("item")
+                ));
+                // Something the user asked for still starts; a queue does not run on.
+                if self.after_stop.take() == Some(AfterStop::Replace)
+                    && let Some((item, queue)) = self.pending.take()
+                {
+                    return self.begin(item, queue);
+                }
+                self.queue.clear();
             }
         }
+        Vec::new()
     }
 
-    fn on_playback_finished(&mut self, outcome: PlaybackOutcome) {
-        let title = self
-            .now_playing
-            .take()
-            .map_or_else(|| "item".to_string(), |np| np.title);
+    fn on_playback_finished(&mut self, outcome: PlaybackOutcome) -> Vec<Effect> {
+        let finished = self.now_playing.take();
+        let title = finished
+            .as_ref()
+            .map_or_else(|| "item".to_string(), |np| np.title.clone());
         // Mirror what the server now knows, without refetching.
         for item in self
             .stack
@@ -578,7 +802,7 @@ impl App {
                 data.playback_position_ticks = outcome.position_ticks;
             }
         }
-        if let Some(e) = outcome.error {
+        if let Some(e) = &outcome.error {
             self.error(format!("Playback of “{title}” failed: {e}"));
         } else if !outcome.stopped_reported {
             self.error(format!(
@@ -589,6 +813,55 @@ impl App {
         } else {
             let at = format_time(outcome.position_ticks as f64 / TICKS_PER_SECOND as f64);
             self.info(format!("Stopped “{title}” at {at}"));
+        }
+
+        let finished = finished.map(|np| np.item);
+        match self.after_stop.take() {
+            Some(AfterStop::Replace) => match self.pending.take() {
+                Some((item, queue)) => self.begin(item, queue),
+                None => Vec::new(),
+            },
+            Some(AfterStop::Next) => self.advance(finished),
+            Some(AfterStop::Previous) => match self.history.pop() {
+                Some(previous) => {
+                    if let Some(f) = finished {
+                        self.queue.insert(0, f);
+                    }
+                    self.start_item(previous)
+                }
+                None => Vec::new(),
+            },
+            // Ended by itself: continue only if it played to the end.
+            None if outcome.reached_end && outcome.error.is_none() && self.autoplay => {
+                self.advance(finished)
+            }
+            // Stop button, mpv closed by the user, or an error.
+            Some(AfterStop::Halt) | None => {
+                self.queue.clear();
+                self.history.clear();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Play the next queued item, or look up the next episode of a series.
+    fn advance(&mut self, finished: Option<BaseItem>) -> Vec<Effect> {
+        if let Some(f) = &finished {
+            self.history.push(f.clone());
+        }
+        if !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            return self.start_item(next);
+        }
+        match finished {
+            Some(f) if f.item_type.as_deref() == Some("Episode") && f.series_id.is_some() => {
+                self.info("Looking for the next episode…");
+                vec![Effect::NextEpisode {
+                    series_id: f.series_id.unwrap_or_default(),
+                    episode_id: f.id,
+                }]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -676,7 +949,7 @@ impl App {
     }
 
     fn cycle_focus(&mut self, step: isize) -> Vec<Effect> {
-        let order = Focus::ORDER;
+        let order = Focus::order(self.now_playing.is_some());
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
         let n = order.len() as isize;
         self.focus = order[(i + step).rem_euclid(n) as usize];
@@ -1071,8 +1344,6 @@ pub mod tests {
                 .text
                 .contains("Resuming “Movie 000” at 1:30")
         );
-        // a second Play while mpv runs does not start another one
-        assert!(app.handle_action(Action::Play).is_empty());
 
         app.handle_event(AppEvent::Playback(PlaybackEvent::Started {
             duration: Some(5400.0),
@@ -1109,5 +1380,181 @@ pub mod tests {
         assert_eq!(format_time(0.0), "0:00");
         assert_eq!(format_time(125.9), "2:05");
         assert_eq!(format_time(3723.0), "1:02:03");
+    }
+
+    fn track(i: usize) -> BaseItem {
+        BaseItem {
+            id: format!("t{i}"),
+            name: format!("Track {i}"),
+            item_type: Some("Audio".into()),
+            media_type: Some("Audio".into()),
+            album_artist: Some("Band".into()),
+            index_number: Some(i as i32),
+            ..Default::default()
+        }
+    }
+
+    fn episode(i: usize) -> BaseItem {
+        BaseItem {
+            id: format!("e{i}"),
+            name: format!("Episode {i}"),
+            item_type: Some("Episode".into()),
+            series_id: Some("sr1".into()),
+            series_name: Some("Show".into()),
+            parent_index_number: Some(1),
+            index_number: Some(i as i32),
+            ..Default::default()
+        }
+    }
+
+    /// An app showing `items` one level below the libraries.
+    fn showing(items: Vec<BaseItem>) -> App {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        let total = items.len() as u32;
+        deliver(
+            &mut app,
+            fx,
+            ItemsResult {
+                items,
+                total_record_count: total,
+            },
+        );
+        app
+    }
+
+    fn ended(app: &mut App, id: &str, reached_end: bool) -> Vec<Effect> {
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Finished(
+            PlaybackOutcome {
+                item_id: id.into(),
+                position_ticks: 0,
+                runtime_ticks: None,
+                reached_end,
+                method: crate::api::playback::PlayMethod::DirectPlay,
+                error: None,
+                stopped_reported: true,
+            },
+        )))
+    }
+
+    fn played_id(effects: &[Effect]) -> &str {
+        match effects {
+            [Effect::Play { item }] => &item.id,
+            other => panic!("expected one Play, got {other:?}"),
+        }
+    }
+
+    const STOP: Effect = Effect::Control(PlayerControl::Stop);
+
+    #[test]
+    fn album_tracks_queue_and_autoplay() {
+        let mut app = showing((0..3).map(track).collect());
+        let fx = app.handle_action(Action::Play);
+        assert_eq!(played_id(&fx), "t0");
+        assert_eq!(app.now_playing.as_ref().unwrap().title, "Track 0 — Band");
+        assert_eq!(app.queue.len(), 2);
+
+        // t0 ends by itself → t1 starts
+        assert_eq!(played_id(&ended(&mut app, "t0", true)), "t1");
+
+        // Next: stop t1, then t2 starts
+        assert_eq!(app.handle_action(Action::Next), vec![STOP]);
+        assert_eq!(played_id(&ended(&mut app, "t1", false)), "t2");
+        assert!(app.queue.is_empty());
+
+        // Previous near the start goes back to t1, with t2 queued again
+        assert_eq!(app.handle_action(Action::Previous), vec![STOP]);
+        assert_eq!(played_id(&ended(&mut app, "t2", false)), "t1");
+        assert_eq!(app.queue[0].id, "t2");
+
+        // Previous later in the track restarts it
+        app.now_playing.as_mut().unwrap().position = 42.0;
+        assert_eq!(
+            app.handle_action(Action::Previous),
+            vec![Effect::Control(PlayerControl::Seek {
+                seconds: 0.0,
+                relative: false
+            })]
+        );
+
+        // Stop clears the queue and nothing else starts
+        app.focus = Focus::Player(crate::tui::action::PlayerButton::Stop);
+        assert_eq!(app.handle_action(Action::Activate), vec![STOP]);
+        assert!(ended(&mut app, "t1", false).is_empty());
+        assert!(app.queue.is_empty() && app.now_playing.is_none());
+        assert_eq!(
+            app.focus,
+            Focus::List,
+            "player bar gone, focus returns to the list"
+        );
+    }
+
+    #[test]
+    fn closing_mpv_or_disabling_autoplay_stops_the_queue() {
+        let mut app = showing((0..3).map(track).collect());
+        app.handle_action(Action::Play);
+        // user closed mpv mid-track: not reached_end → no autoplay
+        assert!(ended(&mut app, "t0", false).is_empty());
+        assert!(app.queue.is_empty());
+
+        let mut app = showing((0..3).map(track).collect());
+        app.autoplay = false;
+        app.handle_action(Action::Play);
+        assert!(ended(&mut app, "t0", true).is_empty());
+    }
+
+    #[test]
+    fn last_episode_of_a_season_looks_up_the_next_one() {
+        let mut app = showing(vec![episode(1), episode(2)]);
+        app.handle_action(Action::Down);
+        assert_eq!(played_id(&app.handle_action(Action::Play)), "e2");
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().title,
+            "Show · S1E2 · Episode 2"
+        );
+        assert_eq!(
+            ended(&mut app, "e2", true),
+            vec![Effect::NextEpisode {
+                series_id: "sr1".into(),
+                episode_id: "e2".into()
+            }]
+        );
+        let mut next = episode(1);
+        next.id = "s2e1".into();
+        let fx = app.handle_event(AppEvent::NextEpisode(Ok(Some(Box::new(next)))));
+        assert_eq!(played_id(&fx), "s2e1");
+    }
+
+    #[test]
+    fn playing_something_else_replaces_the_current_playback() {
+        let mut app = showing((0..3).map(track).collect());
+        app.handle_action(Action::Play);
+        app.handle_action(Action::End);
+        assert_eq!(app.handle_action(Action::Play), vec![STOP]);
+        assert_eq!(played_id(&ended(&mut app, "t0", false)), "t2");
+        assert!(app.queue.is_empty());
+    }
+
+    #[test]
+    fn playing_an_album_queues_all_its_tracks() {
+        let album = BaseItem {
+            id: "al1".into(),
+            name: "Album".into(),
+            item_type: Some("MusicAlbum".into()),
+            is_folder: Some(true),
+            ..Default::default()
+        };
+        let mut app = showing(vec![album]);
+        assert_eq!(
+            app.handle_action(Action::Play),
+            vec![Effect::FetchQueue {
+                source: Source::Tracks {
+                    album_id: "al1".into()
+                }
+            }]
+        );
+        let fx = app.handle_event(AppEvent::Queue(Ok((0..4).map(track).collect())));
+        assert_eq!(played_id(&fx), "t0");
+        assert_eq!(app.queue.len(), 3);
     }
 }

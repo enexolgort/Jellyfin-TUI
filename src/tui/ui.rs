@@ -1,8 +1,8 @@
 //! Rendering of the app state. The only side effect is recording clickable regions
 //! (and the list scroll offset) back into the app.
 
-use super::action::{Button, Focus};
-use super::app::{App, Level, StatusKind, is_container};
+use super::action::{Button, Focus, PlayerButton};
+use super::app::{App, Level, StatusKind, display_title, format_time, is_container};
 use super::input::{BINDINGS, Target};
 use crate::api::models::{BaseItem, TICKS_PER_SECOND};
 use ratatui::Frame;
@@ -32,9 +32,11 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
 /// Draw the whole screen and record clickable regions in `app.hits`.
 pub fn render(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
-    let [header, body, status] = Layout::vertical([
+    let player_height = if app.now_playing.is_some() { 5 } else { 0 };
+    let [header, body, player, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(player_height),
         Constraint::Length(1),
     ])
     .areas(frame.area());
@@ -47,6 +49,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_list(frame, app, list);
     render_details(frame, app, details);
     render_actions(frame, app, actions);
+    if app.now_playing.is_some() {
+        render_player(frame, app, player);
+    }
     render_status(frame, app, status);
     if app.show_help {
         render_help(frame, app);
@@ -339,6 +344,103 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+fn player_label(button: PlayerButton, paused: bool) -> &'static str {
+    match button {
+        PlayerButton::Previous => "◁ Prev (b)",
+        PlayerButton::SeekBack => "« 10s ([)",
+        PlayerButton::PlayPause if paused => "▶ Resume (x)",
+        PlayerButton::PlayPause => "‖ Pause (x)",
+        PlayerButton::SeekForward => "10s » (])",
+        PlayerButton::Stop => "■ Stop (s)",
+        PlayerButton::Next => "▷ Next (n)",
+    }
+}
+
+/// The player bar: title and time, a clickable progress bar, and the controls.
+fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(np) = app.now_playing.clone() else {
+        return;
+    };
+    let mut title = String::from("Now playing");
+    if let Some(next) = app.queue.first() {
+        title.push_str(&format!(" · next: {}", display_title(next)));
+        if app.queue.len() > 1 {
+            title.push_str(&format!(" (+{})", app.queue.len() - 1));
+        }
+    }
+    let focused = matches!(app.focus, Focus::Player(_)) && !app.show_help;
+    let block = pane_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 3 || inner.width < 10 {
+        return;
+    }
+    let [info, bar, buttons] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+
+    // title … position / duration
+    let time = match np.duration {
+        Some(d) => format!("{} / {}", format_time(np.position), format_time(d)),
+        None => format_time(np.position),
+    };
+    let icon = if np.paused { "‖" } else { "▶" };
+    let [title_area, time_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(time.chars().count() as u16 + 1),
+    ])
+    .areas(info);
+    frame.render_widget(
+        Paragraph::new(format!("{icon} {}", np.title))
+            .style(Style::new().fg(Color::White).add_modifier(Modifier::BOLD)),
+        title_area,
+    );
+    frame.render_widget(
+        Paragraph::new(time).style(Style::new().fg(Color::Gray)),
+        time_area,
+    );
+
+    // progress bar
+    let ratio = np
+        .duration
+        .filter(|d| *d > 0.0)
+        .map_or(0.0, |d| (np.position / d).clamp(0.0, 1.0));
+    let filled = (ratio * f64::from(bar.width)).round() as usize;
+    let rest = (bar.width as usize).saturating_sub(filled);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("━".repeat(filled), Style::new().fg(ACCENT)),
+            Span::styled("─".repeat(rest), Style::new().fg(Color::DarkGray)),
+        ])),
+        bar,
+    );
+    app.hits.push(bar, Target::Progress);
+
+    // controls
+    let mut x = buttons.x;
+    let right = buttons.x + buttons.width;
+    for button in PlayerButton::ALL {
+        let label = player_label(button, np.paused);
+        let width = (Span::raw(label).width() as u16).min(right.saturating_sub(x));
+        if width == 0 {
+            break;
+        }
+        let style = if app.focus == Focus::Player(button) && !app.show_help {
+            Style::new()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        let rect = Rect::new(x, buttons.y, width, 1);
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        app.hits.push(rect, Target::PlayerButton(button));
+        x = x.saturating_add(width + 2);
+        if x >= right {
+            break;
+        }
+    }
+}
+
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     let level = app.level();
     let mut right = String::new();
@@ -359,22 +461,6 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
                 StatusKind::Info => Style::new().fg(ACCENT),
             },
         ),
-        (None, _) if app.now_playing.is_some() => {
-            let np = app.now_playing.as_ref().unwrap();
-            let icon = if np.paused { "⏸" } else { "▶" };
-            let total = np
-                .duration
-                .map(|d| format!(" / {}", crate::tui::app::format_time(d)))
-                .unwrap_or_default();
-            (
-                format!(
-                    "{icon} {}  {}{total}",
-                    np.title,
-                    crate::tui::app::format_time(np.position)
-                ),
-                Style::new().fg(ACCENT),
-            )
-        }
         (None, Some(l)) if l.loading => ("Loading…".into(), Style::new().fg(Color::Gray)),
         _ => (String::new(), Style::new()),
     };
@@ -561,5 +647,32 @@ mod tests {
         assert_eq!(format_runtime(26_400_000_000), "44m");
         assert_eq!(format_position(12_000_000_000), "20:00");
         assert_eq!(format_position(372_300_000_000), "10:20:30");
+    }
+
+    #[test]
+    fn player_bar_shows_title_time_controls_and_is_clickable() {
+        let mut app = movies_app();
+        let out = draw(&mut app, 110, 24);
+        assert!(!out.contains("Now playing"), "no player bar while idle");
+
+        app.handle_action(Action::Play);
+        app.handle_event(crate::tui::app::AppEvent::Playback(
+            crate::player::PlaybackEvent::Position {
+                position: 65.0,
+                duration: Some(600.0),
+                paused: true,
+            },
+        ));
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("Now playing"), "{out}");
+        assert!(out.contains("1:05 / 10:00"), "{out}");
+        assert!(out.contains("▶ Resume (x)"), "paused shows Resume\n{out}");
+        assert!(out.contains("▷ Next (n)"), "{out}");
+        assert!(app.hits.rect_of(Target::Progress).is_some());
+        assert!(
+            app.hits
+                .rect_of(Target::PlayerButton(PlayerButton::Stop))
+                .is_some()
+        );
     }
 }

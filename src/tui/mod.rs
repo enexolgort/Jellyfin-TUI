@@ -22,7 +22,7 @@ use crate::api::models::{BaseItem, ItemsResult};
 use crate::config::{Config, Session};
 use crate::player::{self, PlayRequest, PlayerControl, PlayerOptions};
 use anyhow::Result;
-use app::{App, AppEvent, Effect, Source, UserDataChange};
+use app::{App, AppEvent, Effect, Source, UserDataChange, is_audio};
 use futures_util::StreamExt;
 use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 /// Run the TUI until the user quits.
 pub async fn run(config: &Config, session: &Session, client: Client) -> Result<()> {
     let mut app = App::new(session.server_url.clone(), session.user_name.clone());
+    app.autoplay = config.autoplay;
     let mut guard = terminal::TerminalGuard::new(config.mouse)?;
     let result = event_loop(&mut guard.terminal, &mut app, client, &session.user_id).await;
     drop(guard);
@@ -84,6 +85,9 @@ async fn event_loop(
     }
 }
 
+/// Most items queued at once when playing a whole album, season or playlist.
+const QUEUE_LIMIT: u32 = 1000;
+
 /// The playback running in the background, if any.
 struct ActivePlayback {
     controls: mpsc::UnboundedSender<PlayerControl>,
@@ -110,10 +114,15 @@ fn run_effects(
     for effect in effects {
         match effect {
             Effect::Play { item } => {
+                let mut options = PlayerOptions::default();
+                if is_audio(&item) {
+                    // Music plays from the terminal: no window (not even for cover art).
+                    options.extra_args.push("--no-video".into());
+                }
                 let mut handle = player::spawn_playback(
                     client.clone(),
                     PlayRequest::from_item(user_id, &item),
-                    PlayerOptions::default(),
+                    options,
                 );
                 let controls = handle.controls();
                 let tx = tx.clone();
@@ -125,6 +134,35 @@ fn run_effects(
                 *playback = Some(ActivePlayback {
                     controls,
                     forwarder,
+                });
+            }
+            Effect::Control(control) => {
+                if let Some(p) = playback.as_ref() {
+                    let _ = p.controls.send(control);
+                }
+            }
+            Effect::NextEpisode {
+                series_id,
+                episode_id,
+            } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = client
+                        .next_episode(&user_id, &series_id, &episode_id)
+                        .await
+                        .map(|next| next.map(Box::new))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::NextEpisode(result));
+                });
+            }
+            Effect::FetchQueue { source } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = fetch(&client, &user_id, &source, 0, QUEUE_LIMIT)
+                        .await
+                        .map(|page| page.items)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::Queue(result));
                 });
             }
             Effect::Fetch {
@@ -182,6 +220,16 @@ async fn fetch(
             client.items(user_id, parent_id, start_index, limit).await
         }
         Source::Seasons { series_id } => client.seasons(user_id, series_id).await,
+        Source::Tracks { album_id } => {
+            client
+                .album_tracks(user_id, album_id, start_index, limit)
+                .await
+        }
+        Source::ArtistAlbums { artist_id } => {
+            client
+                .artist_albums(user_id, artist_id, start_index, limit)
+                .await
+        }
         Source::Episodes {
             series_id,
             season_id,

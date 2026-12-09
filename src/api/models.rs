@@ -76,6 +76,9 @@ pub struct BaseItem {
     pub child_count: Option<i32>,
     pub media_type: Option<String>,
     pub user_data: Option<UserItemData>,
+    /// Music: album name and album artist.
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
 }
 
 /// Per-user state of an item.
