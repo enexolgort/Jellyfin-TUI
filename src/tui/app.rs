@@ -1,0 +1,791 @@
+//! App state and its transitions. No I/O: actions and network results go in,
+//! [`Effect`]s (requests for I/O) come out and are executed by the event loop.
+
+use super::action::{Action, Button, Focus, Pane};
+use super::hit::HitMap;
+use super::input::Target;
+use crate::api::items::PAGE_SIZE;
+use crate::api::models::{BaseItem, ItemsResult};
+
+/// Start loading the next page when the selection is this close to the end.
+pub const LOAD_AHEAD: usize = 20;
+/// Rows moved per scroll-wheel step in the list.
+pub const WHEEL_STEP: usize = 3;
+
+/// Where the items of a level come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The user's libraries (`/UserViews`).
+    Views,
+    /// Children of a folder (`/Items?parentId=`).
+    Children { parent_id: String },
+    /// Seasons of a series (`/Shows/{id}/Seasons`).
+    Seasons { series_id: String },
+    /// Episodes of a season (`/Shows/{id}/Episodes?seasonId=`).
+    Episodes {
+        series_id: String,
+        season_id: String,
+    },
+}
+
+impl Source {
+    /// Whether the endpoint is fetched page by page.
+    pub fn paginated(&self) -> bool {
+        matches!(self, Source::Children { .. } | Source::Episodes { .. })
+    }
+
+    /// Where opening `item` leads, if it is a container. `parent` is the source of the
+    /// level the item is listed in (a season may lack `SeriesId`).
+    pub fn for_item(item: &BaseItem, parent: &Source) -> Option<Source> {
+        let kind = item.item_type.as_deref().unwrap_or_default();
+        match kind {
+            "Series" => Some(Source::Seasons {
+                series_id: item.id.clone(),
+            }),
+            "Season" => {
+                let series_id = item.series_id.clone().or_else(|| match parent {
+                    Source::Seasons { series_id } => Some(series_id.clone()),
+                    _ => None,
+                });
+                Some(match series_id {
+                    Some(series_id) => Source::Episodes {
+                        series_id,
+                        season_id: item.id.clone(),
+                    },
+                    None => Source::Children {
+                        parent_id: item.id.clone(),
+                    },
+                })
+            }
+            _ if is_container(item) => Some(Source::Children {
+                parent_id: item.id.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Folders and other items that are browsed into rather than played.
+pub fn is_container(item: &BaseItem) -> bool {
+    item.is_folder.unwrap_or(false)
+        || matches!(
+            item.item_type.as_deref(),
+            Some(
+                "Series"
+                    | "Season"
+                    | "BoxSet"
+                    | "Folder"
+                    | "CollectionFolder"
+                    | "UserView"
+                    | "Playlist"
+                    | "MusicAlbum"
+                    | "MusicArtist"
+            )
+        )
+}
+
+/// One screen in the navigation stack.
+#[derive(Debug, Clone)]
+pub struct Level {
+    /// Unique per load; responses for an old id are dropped.
+    pub id: u64,
+    pub title: String,
+    pub source: Source,
+    pub items: Vec<BaseItem>,
+    /// Total reported by the server, once known.
+    pub total: Option<u32>,
+    pub selected: usize,
+    /// First visible row (kept by the renderer).
+    pub offset: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl Level {
+    fn new(id: u64, title: impl Into<String>, source: Source) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            source,
+            items: Vec::new(),
+            total: None,
+            selected: 0,
+            offset: 0,
+            loading: false,
+            error: None,
+        }
+    }
+
+    /// Whether the server has items not loaded yet.
+    pub fn has_more(&self) -> bool {
+        match self.total {
+            None => true,
+            Some(total) => self.items.len() < total as usize,
+        }
+    }
+}
+
+/// I/O requested by the app, executed by the event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Fetch {
+        level_id: u64,
+        source: Source,
+        start_index: u32,
+        limit: u32,
+    },
+}
+
+/// Results coming back from background tasks.
+#[derive(Debug)]
+pub enum AppEvent {
+    Page {
+        level_id: u64,
+        start_index: u32,
+        result: Result<ItemsResult<BaseItem>, String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub kind: StatusKind,
+    pub text: String,
+}
+
+pub struct App {
+    /// Server address shown in the header (never contains the token).
+    pub server: String,
+    pub user: String,
+    /// Navigation stack; never empty after [`App::start`].
+    pub stack: Vec<Level>,
+    pub focus: Focus,
+    pub show_help: bool,
+    pub status: Option<Status>,
+    pub should_quit: bool,
+    /// Vertical scroll of the details text.
+    pub details_scroll: u16,
+    /// Clickable regions from the last render.
+    pub hits: HitMap<Target>,
+    /// Visible list rows in the last render (for PageUp/PageDown).
+    pub list_height: usize,
+    next_id: u64,
+}
+
+impl App {
+    pub fn new(server: impl Into<String>, user: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            user: user.into(),
+            stack: Vec::new(),
+            focus: Focus::List,
+            show_help: false,
+            status: None,
+            should_quit: false,
+            details_scroll: 0,
+            hits: HitMap::default(),
+            list_height: 10,
+            next_id: 0,
+        }
+    }
+
+    /// Open the root level (the user's libraries).
+    pub fn start(&mut self) -> Vec<Effect> {
+        self.stack.clear();
+        self.push_level("Libraries", Source::Views)
+    }
+
+    pub fn level(&self) -> Option<&Level> {
+        self.stack.last()
+    }
+
+    fn level_mut(&mut self) -> Option<&mut Level> {
+        self.stack.last_mut()
+    }
+
+    pub fn selected_item(&self) -> Option<&BaseItem> {
+        let level = self.level()?;
+        level.items.get(level.selected)
+    }
+
+    pub fn breadcrumb(&self) -> String {
+        self.stack
+            .iter()
+            .map(|l| l.title.as_str())
+            .collect::<Vec<_>>()
+            .join(" › ")
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status = Some(Status {
+            kind: StatusKind::Info,
+            text: text.into(),
+        });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.status = Some(Status {
+            kind: StatusKind::Error,
+            text: text.into(),
+        });
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn push_level(&mut self, title: impl Into<String>, source: Source) -> Vec<Effect> {
+        let id = self.fresh_id();
+        self.stack.push(Level::new(id, title, source));
+        self.focus = Focus::List;
+        self.details_scroll = 0;
+        self.maybe_load_more()
+    }
+
+    /// Request the next page of the current level if the selection is near the end
+    /// of what is loaded and the server has more.
+    fn maybe_load_more(&mut self) -> Vec<Effect> {
+        let Some(level) = self.stack.last_mut() else {
+            return Vec::new();
+        };
+        let near_end = level.selected + LOAD_AHEAD >= level.items.len();
+        let first_load = level.total.is_none() && level.items.is_empty();
+        let can_page = level.source.paginated() || first_load;
+        if level.loading || level.error.is_some() || !level.has_more() || !near_end || !can_page {
+            return Vec::new();
+        }
+        level.loading = true;
+        let start_index = level.items.len() as u32;
+        vec![Effect::Fetch {
+            level_id: level.id,
+            source: level.source.clone(),
+            start_index,
+            limit: PAGE_SIZE,
+        }]
+    }
+
+    /// Apply a result from a background task.
+    pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
+        match event {
+            AppEvent::Page {
+                level_id,
+                start_index,
+                result,
+            } => {
+                let Some(level) = self.stack.iter_mut().find(|l| l.id == level_id) else {
+                    return Vec::new(); // the user navigated away; drop it
+                };
+                if start_index as usize != level.items.len() {
+                    return Vec::new(); // stale or duplicate page
+                }
+                level.loading = false;
+                match result {
+                    Ok(page) => {
+                        let received = page.items.len();
+                        level.items.extend(page.items);
+                        level.total = Some(if level.source.paginated() && received > 0 {
+                            page.total_record_count.max(level.items.len() as u32)
+                        } else {
+                            // non-paginated endpoint, or an empty page: nothing more to get
+                            level.items.len() as u32
+                        });
+                    }
+                    Err(e) => {
+                        level.error = Some(e.clone());
+                        let msg = if e.contains("not authorized") {
+                            "Session expired or invalid: quit (q) and run `jellyfin-tui login`"
+                                .to_string()
+                        } else {
+                            format!("Error: {e} (press r to retry)")
+                        };
+                        self.error(msg);
+                        return Vec::new();
+                    }
+                }
+                let is_current = self.level().is_some_and(|l| l.id == level_id);
+                if is_current {
+                    self.maybe_load_more()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// The single place where every action is handled.
+    pub fn handle_action(&mut self, action: Action) -> Vec<Effect> {
+        if self.show_help {
+            match action {
+                Action::Help | Action::Back => self.show_help = false,
+                Action::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        match action {
+            Action::Quit => {
+                self.should_quit = true;
+                Vec::new()
+            }
+            Action::Help => {
+                self.show_help = true;
+                Vec::new()
+            }
+            Action::Back => self.back(),
+            Action::Open => self.open(),
+            Action::Activate => match self.focus {
+                Focus::List => self.open(),
+                Focus::Button(b) => self.handle_action(b.action()),
+            },
+            Action::Up => self.move_by(-1),
+            Action::Down => self.move_by(1),
+            Action::PageUp => self.move_by(-(self.list_height.max(1) as isize)),
+            Action::PageDown => self.move_by(self.list_height.max(1) as isize),
+            Action::Home => self.move_to(0),
+            Action::End => self.move_to(usize::MAX),
+            Action::FocusNext => self.cycle_focus(1),
+            Action::FocusPrev => self.cycle_focus(-1),
+            Action::FocusList => {
+                self.focus = Focus::List;
+                Vec::new()
+            }
+            Action::Select(i) => {
+                self.focus = Focus::List;
+                self.move_to(i)
+            }
+            Action::OpenRow(i) => {
+                self.focus = Focus::List;
+                let mut effects = self.move_to(i);
+                effects.extend(self.open());
+                effects
+            }
+            Action::Press(b) => {
+                self.focus = Focus::Button(b);
+                self.handle_action(b.action())
+            }
+            Action::ScrollUp(Pane::List) => self.move_by(-(WHEEL_STEP as isize)),
+            Action::ScrollDown(Pane::List) => self.move_by(WHEEL_STEP as isize),
+            Action::ScrollUp(Pane::Details) => {
+                self.details_scroll = self.details_scroll.saturating_sub(1);
+                Vec::new()
+            }
+            Action::ScrollDown(Pane::Details) => {
+                self.details_scroll = self.details_scroll.saturating_add(1);
+                Vec::new()
+            }
+            Action::Refresh => self.refresh(),
+            // Library actions: each routes through one method, so wiring a backend
+            // later only changes that method.
+            Action::Play => self.play(),
+            Action::TogglePlayed => self.toggle_played(),
+            Action::ToggleFavorite => self.toggle_favorite(),
+        }
+    }
+
+    // --- library actions (backends arrive in later milestones) -----------------
+
+    /// Play the selected item. TODO(v0.3.0): return an `Effect::Play` for the player.
+    fn play(&mut self) -> Vec<Effect> {
+        let Some(name) = self.selected_item().map(|i| i.name.clone()) else {
+            self.info("Nothing selected");
+            return Vec::new();
+        };
+        self.info(format!("Playback arrives in v0.3.0 (would play “{name}”)"));
+        Vec::new()
+    }
+
+    /// Mark the selected item played/unplayed.
+    /// TODO(v0.4.0): return an effect calling `/UserPlayedItems/{id}`.
+    fn toggle_played(&mut self) -> Vec<Effect> {
+        if self.selected_item().is_none() {
+            self.info("Nothing selected");
+            return Vec::new();
+        }
+        self.info("Mark played is coming in v0.4.0");
+        Vec::new()
+    }
+
+    /// Favorite/unfavorite the selected item.
+    /// TODO(v0.4.0): return an effect calling `/UserFavoriteItems/{id}`.
+    fn toggle_favorite(&mut self) -> Vec<Effect> {
+        if self.selected_item().is_none() {
+            self.info("Nothing selected");
+            return Vec::new();
+        }
+        self.info("Favorites are coming in v0.4.0");
+        Vec::new()
+    }
+
+    // --- navigation ------------------------------------------------------------
+
+    fn open(&mut self) -> Vec<Effect> {
+        let Some(level) = self.level() else {
+            return Vec::new();
+        };
+        let Some(item) = level.items.get(level.selected) else {
+            return Vec::new();
+        };
+        match Source::for_item(item, &level.source) {
+            Some(source) => {
+                let title = item.name.clone();
+                self.status = None;
+                self.push_level(title, source)
+            }
+            None => self.play(),
+        }
+    }
+
+    fn back(&mut self) -> Vec<Effect> {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            self.focus = Focus::List;
+            self.details_scroll = 0;
+            self.status = None;
+            // a page may have arrived while this level was in the background
+            self.maybe_load_more()
+        } else {
+            self.info("At the top level (press q to quit)");
+            Vec::new()
+        }
+    }
+
+    fn refresh(&mut self) -> Vec<Effect> {
+        let id = self.fresh_id();
+        let Some(level) = self.level_mut() else {
+            return Vec::new();
+        };
+        let (title, source) = (level.title.clone(), level.source.clone());
+        *level = Level::new(id, title, source);
+        self.status = None;
+        self.details_scroll = 0;
+        self.maybe_load_more()
+    }
+
+    fn move_to(&mut self, index: usize) -> Vec<Effect> {
+        let Some(level) = self.level_mut() else {
+            return Vec::new();
+        };
+        let new = index.min(level.items.len().saturating_sub(1));
+        if new != level.selected {
+            level.selected = new;
+            self.details_scroll = 0;
+        }
+        self.maybe_load_more()
+    }
+
+    fn move_by(&mut self, delta: isize) -> Vec<Effect> {
+        let current = self.level().map_or(0, |l| l.selected);
+        self.move_to(current.saturating_add_signed(delta))
+    }
+
+    fn cycle_focus(&mut self, step: isize) -> Vec<Effect> {
+        let order = Focus::ORDER;
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
+        let n = order.len() as isize;
+        self.focus = order[(i + step).rem_euclid(n) as usize];
+        Vec::new()
+    }
+
+    /// Whether `button` is the focused element.
+    pub fn is_focused(&self, button: Button) -> bool {
+        self.focus == Focus::Button(button)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn fixture(name: &str) -> ItemsResult<BaseItem> {
+        let text = match name {
+            "views" => include_str!("../../tests/fixtures/user_views.json"),
+            "movies" => include_str!("../../tests/fixtures/items_movies.json"),
+            "shows" => include_str!("../../tests/fixtures/items_shows.json"),
+            "seasons" => include_str!("../../tests/fixtures/items_seasons.json"),
+            "episodes" => include_str!("../../tests/fixtures/items_episodes.json"),
+            _ => panic!("unknown fixture {name}"),
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn fetch_of(effects: &[Effect]) -> (u64, Source, u32) {
+        match effects {
+            [
+                Effect::Fetch {
+                    level_id,
+                    source,
+                    start_index,
+                    ..
+                },
+            ] => (*level_id, source.clone(), *start_index),
+            other => panic!("expected one fetch, got {other:?}"),
+        }
+    }
+
+    /// Answer the single fetch in `effects` with `page`.
+    pub fn deliver(
+        app: &mut App,
+        effects: Vec<Effect>,
+        page: ItemsResult<BaseItem>,
+    ) -> Vec<Effect> {
+        let (level_id, _, start_index) = fetch_of(&effects);
+        app.handle_event(AppEvent::Page {
+            level_id,
+            start_index,
+            result: Ok(page),
+        })
+    }
+
+    /// An app showing the libraries fixture.
+    pub fn started() -> App {
+        let mut app = App::new("http://jf.lan:8096", "alice");
+        let effects = app.start();
+        assert_eq!(fetch_of(&effects).1, Source::Views);
+        assert!(deliver(&mut app, effects, fixture("views")).is_empty());
+        app
+    }
+
+    fn movie(i: usize) -> BaseItem {
+        BaseItem {
+            id: format!("m{i}"),
+            name: format!("Movie {i:03}"),
+            item_type: Some("Movie".into()),
+            ..Default::default()
+        }
+    }
+
+    fn page(start: usize, count: usize, total: u32) -> ItemsResult<BaseItem> {
+        ItemsResult {
+            items: (start..start + count).map(movie).collect(),
+            total_record_count: total,
+        }
+    }
+
+    #[test]
+    fn navigation_stack_series_seasons_episodes() {
+        let mut app = started();
+        assert_eq!(app.level().unwrap().items.len(), 2);
+        assert_eq!(app.breadcrumb(), "Libraries");
+
+        // Shows library → /Items?parentId=t1
+        let fx = app.handle_action(Action::Down);
+        assert!(fx.is_empty());
+        let fx = app.handle_action(Action::Activate);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Children {
+                parent_id: "t1".into()
+            }
+        );
+        assert!(app.level().unwrap().loading);
+        assert!(deliver(&mut app, fx, fixture("shows")).is_empty());
+        assert!(!app.level().unwrap().loading);
+
+        // Series → seasons
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Seasons {
+                series_id: "sr1".into()
+            }
+        );
+        deliver(&mut app, fx, fixture("seasons"));
+
+        // Season → episodes
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Episodes {
+                series_id: "sr1".into(),
+                season_id: "se1".into()
+            }
+        );
+        deliver(&mut app, fx, fixture("episodes"));
+        assert_eq!(
+            app.breadcrumb(),
+            "Libraries › Shows › Example Show › Season 1"
+        );
+
+        // Episode → play placeholder, no navigation
+        let fx = app.handle_action(Action::Open);
+        assert!(fx.is_empty());
+        assert_eq!(app.stack.len(), 4);
+        assert!(app.status.as_ref().unwrap().text.contains("v0.3.0"));
+
+        // back up to the root, then one more back stays put
+        for depth in [3, 2, 1, 1] {
+            app.handle_action(Action::Back);
+            assert_eq!(app.stack.len(), depth);
+        }
+        assert_eq!(app.level().unwrap().selected, 1, "selection is kept");
+    }
+
+    #[test]
+    fn stale_responses_are_dropped() {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open); // Movies
+        app.handle_action(Action::Back);
+        assert!(deliver(&mut app, fx, fixture("movies")).is_empty());
+        assert_eq!(app.stack.len(), 1);
+        assert_eq!(app.level().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn pagination_loads_next_page_near_the_end() {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(fetch_of(&fx).2, 0);
+        // first page of 100 out of 250: selection at 0 is far from the end
+        assert!(deliver(&mut app, fx, page(0, 100, 250)).is_empty());
+        assert!(app.handle_action(Action::PageDown).is_empty());
+        // jump close to the end of the loaded items
+        let fx = app.handle_action(Action::Select(100 - LOAD_AHEAD));
+        let (_, _, start) = fetch_of(&fx);
+        assert_eq!(start, 100);
+        // no duplicate request while loading
+        assert!(app.handle_action(Action::Down).is_empty());
+        assert!(deliver(&mut app, fx, page(100, 100, 250)).is_empty());
+        assert_eq!(app.level().unwrap().items.len(), 200);
+        // End goes to the last loaded item and fetches the rest
+        let fx = app.handle_action(Action::End);
+        assert_eq!(app.level().unwrap().selected, 199);
+        assert_eq!(fetch_of(&fx).2, 200);
+        assert!(deliver(&mut app, fx, page(200, 50, 250)).is_empty());
+        assert!(!app.level().unwrap().has_more());
+        assert!(app.handle_action(Action::End).is_empty());
+        assert_eq!(app.level().unwrap().selected, 249);
+    }
+
+    #[test]
+    fn small_first_page_with_selection_at_end_loads_again_immediately() {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        // a server returning fewer items than the page size: still near the end
+        let fx = deliver(&mut app, fx, page(0, 10, 30));
+        assert_eq!(fetch_of(&fx).2, 10);
+    }
+
+    #[test]
+    fn errors_go_to_the_status_bar_and_refresh_retries() {
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        let (level_id, _, start_index) = fetch_of(&fx);
+        app.handle_event(AppEvent::Page {
+            level_id,
+            start_index,
+            result: Err("not authorized (Items): wrong credentials or expired session".into()),
+        });
+        let status = app.status.clone().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(status.text.contains("jellyfin-tui login"));
+        // no retry loop while in error
+        assert!(app.handle_action(Action::Down).is_empty());
+        let fx = app.handle_action(Action::Refresh);
+        let (new_id, _, start) = fetch_of(&fx);
+        assert_ne!(new_id, level_id);
+        assert_eq!(start, 0);
+        assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn focus_cycles_through_list_and_buttons() {
+        let mut app = started();
+        assert_eq!(app.focus, Focus::List);
+        let expected = [
+            Focus::Button(Button::Play),
+            Focus::Button(Button::MarkPlayed),
+            Focus::Button(Button::Favorite),
+            Focus::List,
+        ];
+        for f in expected {
+            app.handle_action(Action::FocusNext);
+            assert_eq!(app.focus, f);
+        }
+        app.handle_action(Action::FocusPrev);
+        assert_eq!(app.focus, Focus::Button(Button::Favorite));
+        // Activate presses the focused button instead of opening
+        assert!(app.handle_action(Action::Activate).is_empty());
+        assert_eq!(app.stack.len(), 1);
+        assert!(app.status.as_ref().unwrap().text.contains("v0.4.0"));
+        app.handle_action(Action::Select(0));
+        assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn buttons_and_shortcuts_do_the_same_thing() {
+        for (button, key_action) in [
+            (Button::Play, Action::Play),
+            (Button::MarkPlayed, Action::TogglePlayed),
+            (Button::Favorite, Action::ToggleFavorite),
+        ] {
+            let mut by_key = started();
+            let mut by_click = started();
+            by_key.handle_action(key_action);
+            by_click.handle_action(Action::Press(button));
+            assert_eq!(by_key.status, by_click.status);
+            assert_eq!(by_click.focus, Focus::Button(button));
+        }
+    }
+
+    #[test]
+    fn help_overlay_swallows_actions_and_esc_closes_it() {
+        let mut app = started();
+        app.handle_action(Action::Help);
+        assert!(app.show_help);
+        app.handle_action(Action::Down);
+        assert_eq!(app.level().unwrap().selected, 0);
+        app.handle_action(Action::Back);
+        assert!(!app.show_help);
+        assert_eq!(app.stack.len(), 1);
+        app.handle_action(Action::Help);
+        app.handle_action(Action::Quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn double_click_row_opens_it_and_wheel_moves_selection() {
+        let mut app = started();
+        let fx = app.handle_action(Action::OpenRow(1));
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Children {
+                parent_id: "t1".into()
+            }
+        );
+        app.handle_action(Action::Back);
+        app.handle_action(Action::ScrollUp(Pane::List));
+        assert_eq!(app.level().unwrap().selected, 0);
+        app.handle_action(Action::ScrollDown(Pane::Details));
+        app.handle_action(Action::ScrollDown(Pane::Details));
+        assert_eq!(app.details_scroll, 2);
+        app.handle_action(Action::Down);
+        assert_eq!(app.details_scroll, 0, "new selection resets details scroll");
+    }
+
+    #[test]
+    fn season_without_series_id_uses_parent_source() {
+        let season = BaseItem {
+            id: "se9".into(),
+            item_type: Some("Season".into()),
+            is_folder: Some(true),
+            ..Default::default()
+        };
+        let parent = Source::Seasons {
+            series_id: "sr9".into(),
+        };
+        assert_eq!(
+            Source::for_item(&season, &parent),
+            Some(Source::Episodes {
+                series_id: "sr9".into(),
+                season_id: "se9".into()
+            })
+        );
+        assert_eq!(Source::for_item(&movie(1), &parent), None);
+    }
+}

@@ -1,0 +1,3 @@
+{"Items":[
+{"Name":"Example Show","ServerId":"f1","Id":"sr1","Type":"Series","IsFolder":true,"ProductionYear":2015,"Overview":"A show used in tests.","ChildCount":2,"CommunityRating":8.0,"UserData":{"PlaybackPositionTicks":0,"IsFavorite":false,"Played":false,"UnplayedItemCount":9}}
+],"TotalRecordCount":1,"StartIndex":0}
