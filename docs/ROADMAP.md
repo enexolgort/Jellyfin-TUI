@@ -35,7 +35,7 @@ config or behaviour; patch releases are bug fixes only.
       `/Sessions/Playing`, `/Sessions/Playing/Progress` (every ~10 s), `/Sessions/Playing/Stopped`
 - [x] Resume from `UserData.PlaybackPositionTicks` (`--start=`)
 - [x] Transcoding fallback via `TranscodingUrl`
-- [ ] Max-bitrate setting in config
+- [x] Max-bitrate setting in config
 - [x] Pause/seek/stop/next/previous controls from the TUI (player bar + keys)
 
 ## v0.4.0 — Home screen & library actions

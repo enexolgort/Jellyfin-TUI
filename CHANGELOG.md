@@ -6,6 +6,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `max_bitrate` in the config (e.g. `max_bitrate = "8M"`, also `"1500k"`,
+  `"20 Mbps"` or bits/s): streams above it are transcoded by the server, for
+  slow connections. The player bar shows `transcoding` when the server
+  converts the stream.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
