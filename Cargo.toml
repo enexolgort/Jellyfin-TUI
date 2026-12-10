@@ -2,6 +2,8 @@
 name = "jellyfin-tui"
 version = "0.7.0"
 edition = "2024"
+description = "A terminal client for Jellyfin, usable with the keyboard and the mouse"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
