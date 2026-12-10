@@ -62,6 +62,8 @@ pub enum PlayerEvent {
     Pause(bool),
     /// `duration` changed (seconds); `None` while unknown.
     Duration(Option<f64>),
+    /// mpv starts a playlist entry (before loading it).
+    StartFile { entry_id: Option<i64> },
     /// The file was opened and playback is about to start.
     FileLoaded,
     /// A seek started.
@@ -72,6 +74,8 @@ pub enum PlayerEvent {
     EndFile {
         reason: EndReason,
         error: Option<String>,
+        /// The playlist entry that ended.
+        entry_id: Option<i64>,
     },
     /// mpv is exiting.
     Shutdown,
@@ -119,6 +123,9 @@ fn parse_event(event: &str, value: &Value) -> Option<PlayerEvent> {
             "pause" => PlayerEvent::Pause(data.and_then(Value::as_bool)?),
             _ => return None,
         },
+        "start-file" => PlayerEvent::StartFile {
+            entry_id: value.get("playlist_entry_id").and_then(Value::as_i64),
+        },
         "file-loaded" => PlayerEvent::FileLoaded,
         "seek" => PlayerEvent::Seek,
         "playback-restart" => PlayerEvent::PlaybackRestart,
@@ -133,6 +140,7 @@ fn parse_event(event: &str, value: &Value) -> Option<PlayerEvent> {
                 .get("file_error")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            entry_id: value.get("playlist_entry_id").and_then(Value::as_i64),
         },
         "shutdown" => PlayerEvent::Shutdown,
         _ => return None,
@@ -166,6 +174,12 @@ pub enum MpvCommand {
     /// Open a URL. Sent over the private socket instead of the command line,
     /// where other local users could read the token (`ps`, `/proc/*/cmdline`).
     LoadFile(SecretUrl),
+    /// Add a URL to the end of the playlist; mpv moves on to it without a gap.
+    AppendFile(SecretUrl),
+    /// Remove every playlist entry except the one playing.
+    PlaylistClear,
+    /// Go to the next playlist entry now.
+    PlaylistNext,
     /// Add an external subtitle file and select it (`sub-add <url> select`).
     /// Only valid once a file is loaded. The URL contains the token.
     SubAdd(SecretUrl),
@@ -184,6 +198,13 @@ impl MpvCommand {
         match self {
             MpvCommand::ObserveProperty { id, name } => json!(["observe_property", id, name]),
             MpvCommand::LoadFile(url) => json!(["loadfile", url.0, "replace"]),
+            // Per-file options (mpv 0.38+: flags, index, options): launch options such
+            // as --start (resume) or --aid would otherwise apply to this file too.
+            MpvCommand::AppendFile(url) => {
+                json!(["loadfile", url.0, "append", -1, "start=0,aid=auto,sid=auto"])
+            }
+            MpvCommand::PlaylistClear => json!(["playlist-clear"]),
+            MpvCommand::PlaylistNext => json!(["playlist-next"]),
             MpvCommand::SubAdd(url) => json!(["sub-add", url.0, "select"]),
             MpvCommand::SetPause(p) => json!(["set_property", "pause", p]),
             MpvCommand::CyclePause => json!(["cycle", "pause"]),
@@ -204,6 +225,11 @@ impl MpvCommand {
         line.push('\n');
         line
     }
+}
+
+/// `playlist_entry_id` from a `loadfile` reply.
+fn entry_id(data: &Value) -> Option<i64> {
+    data.get("playlist_entry_id").and_then(Value::as_i64)
 }
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -333,11 +359,20 @@ impl MpvIpc {
         Ok(())
     }
 
-    /// Start playing `url` (secret: contains the token).
-    pub async fn load_file(&self, url: &str) -> Result<()> {
+    /// Start playing `url` (secret: contains the token). Returns its playlist
+    /// entry id (mpv 0.38+).
+    pub async fn load_file(&self, url: &str) -> Result<Option<i64>> {
         self.request(MpvCommand::LoadFile(SecretUrl(url.to_string())))
             .await
-            .map(drop)
+            .map(|data| entry_id(&data))
+    }
+
+    /// Queue `url` after the current file (secret: contains the token).
+    /// Returns its playlist entry id (mpv 0.38+).
+    pub async fn append_file(&self, url: &str) -> Result<Option<i64>> {
+        self.request(MpvCommand::AppendFile(SecretUrl(url.to_string())))
+            .await
+            .map(|data| entry_id(&data))
     }
 
     /// Add and select an external subtitle (secret: contains the token).
@@ -400,21 +435,24 @@ mod tests {
             m(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#),
             IpcMessage::Event(PlayerEvent::EndFile {
                 reason: EndReason::Eof,
-                error: None
+                error: None,
+                entry_id: Some(1)
             })
         );
         assert_eq!(
             m(r#"{"event":"end-file","reason":"error","file_error":"loading failed"}"#),
             IpcMessage::Event(PlayerEvent::EndFile {
                 reason: EndReason::Error,
-                error: Some("loading failed".into())
+                error: Some("loading failed".into()),
+                entry_id: None
             })
         );
         assert_eq!(
             m(r#"{"event":"end-file","reason":"quit"}"#),
             IpcMessage::Event(PlayerEvent::EndFile {
                 reason: EndReason::Quit,
-                error: None
+                error: None,
+                entry_id: None
             })
         );
         assert_eq!(
@@ -560,7 +598,8 @@ mod tests {
             events.recv().await,
             Some(PlayerEvent::EndFile {
                 reason: EndReason::Quit,
-                error: None
+                error: None,
+                entry_id: None
             })
         );
         assert_eq!(events.recv().await, Some(PlayerEvent::Shutdown));

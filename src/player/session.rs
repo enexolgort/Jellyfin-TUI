@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What to play.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayRequest {
     pub user_id: String,
     pub item_id: String,
@@ -132,6 +132,13 @@ pub enum PlaybackEvent {
     },
     /// Something non-fatal failed (a server report, an mpv command); playback continues.
     Warning(String),
+    /// mpv moved on to the preloaded item without stopping: `finished` is the
+    /// item that ended (already reported Stopped), `next_item_id` plays now and
+    /// gets its own `Started`.
+    Advanced {
+        finished: PlaybackOutcome,
+        next_item_id: String,
+    },
     /// Playback is over (sent by [`spawn_playback`] only).
     Finished(PlaybackOutcome),
     /// Playback could not start or failed (sent by [`spawn_playback`] only).
@@ -150,6 +157,11 @@ pub enum PlayerControl {
     },
     /// Quit mpv; Stopped is reported as usual.
     Stop,
+    /// Queue this item after the current one so mpv plays it without a gap
+    /// (replacing any earlier preload); `None` removes the preload.
+    Preload(Option<Box<PlayRequest>>),
+    /// Move on to the preloaded item now (stops if there is none).
+    SkipToNext,
 }
 
 /// How playback ended.
@@ -403,6 +415,7 @@ pub async fn run_playback(
     reporter.stopped = false;
 
     let mut session = Session {
+        client,
         ipc: &ipc,
         events,
         state: PlayerState {
@@ -410,6 +423,8 @@ pub async fn run_playback(
             ..Default::default()
         },
         reporter,
+        current: Entry::new(&request.item_id, &stream),
+        next: None,
         pending_subtitle: plan.external_subtitle,
     };
     let exited = async {
@@ -418,46 +433,42 @@ pub async fn run_playback(
     let result = session
         .run(&stream.url, &mut player_events, &mut controls, exited)
         .await;
-    let Session {
-        state,
-        mut reporter,
-        ..
-    } = session;
     if let Err(e) = result {
         let _ = ipc.quit().await;
         process.finish(Duration::from_secs(2)).await;
         return Err(e);
     }
     process.finish(Duration::from_secs(3)).await;
+    // Also reports Stopped when mpv never opened the file, to close the play session.
+    Ok(session.finish_current().await)
+}
 
-    let runtime_ticks = stream
-        .run_time_ticks
-        .or_else(|| state.duration.map(seconds_to_ticks));
-    let (reached_end, error) = match &state.end {
-        Some((EndReason::Eof, _)) => (true, None),
-        Some((EndReason::Error, err)) => (
-            false,
-            Some(err.clone().unwrap_or_else(|| "playback failed".into())),
-        ),
-        _ => (false, None),
-    };
-    if reached_end && let Some(runtime) = runtime_ticks {
-        // time-pos stops slightly before the end; make sure the server sees it watched.
-        reporter.report.position_ticks = reporter.report.position_ticks.max(runtime);
+/// The item behind one mpv playlist entry.
+#[derive(Debug, Clone)]
+struct Entry {
+    item_id: String,
+    method: PlayMethod,
+    run_time_ticks: Option<i64>,
+    /// mpv's `playlist_entry_id`, once known.
+    entry_id: Option<i64>,
+}
+
+impl Entry {
+    fn new(item_id: &str, stream: &SelectedStream) -> Self {
+        Self {
+            item_id: item_id.to_string(),
+            method: stream.method,
+            run_time_ticks: stream.run_time_ticks,
+            entry_id: None,
+        }
     }
-    reporter.report.failed = error.is_some();
-    // Also sent when mpv never opened the file, to close the play session.
-    let stopped_reported = reporter.stop(events).await;
+}
 
-    Ok(PlaybackOutcome {
-        item_id: request.item_id.clone(),
-        position_ticks: reporter.report.position_ticks,
-        runtime_ticks,
-        reached_end,
-        method: stream.method,
-        error,
-        stopped_reported,
-    })
+/// An item appended to mpv's playlist, with its own play session on the server.
+struct Prepared {
+    entry: Entry,
+    /// Not started yet (`stopped: true`, so dropping it reports nothing).
+    reporter: Reporter,
 }
 
 async fn apply_control(ipc: &MpvIpc, control: PlayerControl) -> Result<()> {
@@ -473,15 +484,22 @@ async fn apply_control(ipc: &MpvIpc, control: PlayerControl) -> Result<()> {
             ipc.seek(seconds, mode).await
         }
         PlayerControl::Stop => ipc.quit().await,
+        // handled by the session, which owns the playlist
+        PlayerControl::Preload(_) | PlayerControl::SkipToNext => Ok(()),
     }
 }
 
 /// A running mpv: loads the file, follows its events and applies controls.
 struct Session<'a> {
+    client: &'a Client,
     ipc: &'a MpvIpc,
     events: &'a mpsc::UnboundedSender<PlaybackEvent>,
     state: PlayerState,
+    /// Reports for the item playing now (`current`).
     reporter: Reporter,
+    current: Entry,
+    /// The item mpv plays after `current`, if one was preloaded.
+    next: Option<Prepared>,
     /// External subtitle to add once the file is loaded (contains the token).
     pending_subtitle: Option<StreamUrl>,
 }
@@ -500,7 +518,8 @@ impl Session<'_> {
             self.warn(format!("could not observe mpv properties: {e:#}"));
         }
         // Only now open the file, so no event from the start of playback is missed.
-        self.ipc
+        self.current.entry_id = self
+            .ipc
             .load_file(url.expose())
             .await
             .map_err(|e| e.context("mpv could not open the stream"))?;
@@ -521,7 +540,7 @@ impl Session<'_> {
                 }
                 control = controls.recv(), if controls_open => match control {
                     Some(control) => {
-                        if let Err(e) = apply_control(self.ipc, control).await {
+                        if let Err(e) = self.control(control).await {
                             self.warn(format!("{e:#}"));
                         }
                     }
@@ -543,6 +562,121 @@ impl Session<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn control(&mut self, control: PlayerControl) -> Result<()> {
+        match control {
+            PlayerControl::Preload(request) => self.preload(request.map(|r| *r)).await,
+            PlayerControl::SkipToNext => {
+                if self
+                    .next
+                    .as_ref()
+                    .is_some_and(|n| n.entry.entry_id.is_some())
+                {
+                    self.ipc.request(MpvCommand::PlaylistNext).await.map(drop)
+                } else {
+                    self.ipc.quit().await
+                }
+            }
+            other => apply_control(self.ipc, other).await,
+        }
+    }
+
+    /// Replace what plays after the current item.
+    async fn preload(&mut self, request: Option<PlayRequest>) -> Result<()> {
+        if let Some(old) = self.next.take()
+            && old.entry.entry_id.is_some()
+        {
+            self.ipc.request(MpvCommand::PlaylistClear).await?;
+        }
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let info = self
+            .client
+            .playback_info(
+                &request.user_id,
+                &request.item_id,
+                &PlaybackInfoOptions {
+                    max_streaming_bitrate: request.max_streaming_bitrate,
+                    start_time_ticks: None,
+                    media_source_id: request.media_source_id.clone(),
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                },
+            )
+            .await?;
+        let stream =
+            self.client
+                .select_stream(&request.item_id, request.media_type.as_deref(), &info)?;
+        let mut entry = Entry::new(&request.item_id, &stream);
+        entry.entry_id = self.ipc.append_file(stream.url.expose()).await?;
+        if entry.entry_id.is_none() {
+            // mpv older than 0.38: cannot tell entries apart, so don't preload
+            self.ipc.request(MpvCommand::PlaylistClear).await?;
+            return Ok(());
+        }
+        self.next = Some(Prepared {
+            entry,
+            reporter: Reporter {
+                client: self.client.clone(),
+                report: PlaybackReport::new(&stream, &request.item_id),
+                started: false,
+                stopped: true,
+            },
+        });
+        Ok(())
+    }
+
+    /// Report the current item as stopped and describe how it ended.
+    async fn finish_current(&mut self) -> PlaybackOutcome {
+        let state = &self.state;
+        let runtime_ticks = self
+            .current
+            .run_time_ticks
+            .or_else(|| state.duration.map(seconds_to_ticks));
+        let (reached_end, error) = match &state.end {
+            Some((EndReason::Eof, _)) => (true, None),
+            Some((EndReason::Error, err)) => (
+                false,
+                Some(err.clone().unwrap_or_else(|| "playback failed".into())),
+            ),
+            _ => (false, None),
+        };
+        let reporter = &mut self.reporter;
+        if reached_end && let Some(runtime) = runtime_ticks {
+            // time-pos stops slightly before the end; make sure the server sees it watched.
+            reporter.report.position_ticks = reporter.report.position_ticks.max(runtime);
+        }
+        reporter.report.failed = error.is_some();
+        let stopped_reported = reporter.stop(self.events).await;
+        PlaybackOutcome {
+            item_id: self.current.item_id.clone(),
+            position_ticks: reporter.report.position_ticks,
+            runtime_ticks,
+            reached_end,
+            method: self.current.method,
+            error,
+            stopped_reported,
+        }
+    }
+
+    /// mpv started the preloaded entry: close the previous item, switch over.
+    async fn advance(&mut self, next: Prepared) {
+        let finished = self.finish_current().await;
+        let paused = self.state.paused;
+        self.current = next.entry;
+        self.reporter = next.reporter;
+        self.reporter.stopped = false;
+        self.reporter.report.is_paused = paused;
+        self.state = PlayerState {
+            paused,
+            ..Default::default()
+        };
+        let _ = self.events.send(PlaybackEvent::Advanced {
+            finished,
+            next_item_id: self.current.item_id.clone(),
+        });
     }
 
     fn warn(&self, message: String) {
@@ -623,7 +757,28 @@ impl Session<'_> {
                         .await;
                 }
             }
-            PlayerEvent::EndFile { reason, error } => state.end = Some((reason, error)),
+            PlayerEvent::StartFile { entry_id } => {
+                let is_next = entry_id.is_some()
+                    && self
+                        .next
+                        .as_ref()
+                        .is_some_and(|n| n.entry.entry_id == entry_id);
+                if is_next && let Some(next) = self.next.take() {
+                    self.advance(next).await;
+                } else if self.current.entry_id.is_none() {
+                    self.current.entry_id = entry_id;
+                }
+            }
+            PlayerEvent::EndFile {
+                reason,
+                error,
+                entry_id,
+            } => {
+                // ignore entries that are not the current one (none should end)
+                if entry_id.is_none() || entry_id == self.current.entry_id {
+                    state.end = Some((reason, error));
+                }
+            }
             PlayerEvent::Shutdown => {}
         }
     }
@@ -770,9 +925,17 @@ mod tests {
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (_controls_tx, mut controls) = mpsc::unbounded_channel();
         let mut session = Session {
+            client: &client,
             ipc: &ipc,
             events: &events_tx,
             state: PlayerState::default(),
+            current: Entry {
+                item_id: "item1".into(),
+                method: PlayMethod::DirectPlay,
+                run_time_ticks: None,
+                entry_id: None,
+            },
+            next: None,
             reporter: Reporter {
                 client: client.clone(),
                 report: PlaybackReport {
@@ -1091,5 +1254,128 @@ mod tests {
             .find(|(_, t, _)| t.contains("/PlaybackInfo"))
             .unwrap();
         assert_eq!(info.2["StartTimeTicks"], 300_000_000);
+    }
+
+    fn second_track() -> Option<Box<PlayRequest>> {
+        Some(Box::new(PlayRequest {
+            title: "More silence".into(),
+            media_type: Some("Audio".into()),
+            ..PlayRequest::new("u1", "item2")
+        }))
+    }
+
+    /// (path, ItemId) of the Playing / Stopped reports, in order.
+    fn starts_and_stops(log: &Log) -> Vec<(String, String)> {
+        reports(log)
+            .into_iter()
+            .filter(|(p, _)| p == "/Sessions/Playing" || p == "/Sessions/Playing/Stopped")
+            .map(|(p, b)| (p, b["ItemId"].as_str().unwrap_or("").to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs mpv installed"]
+    async fn moves_on_to_the_preloaded_item_in_the_same_mpv() {
+        let (base, log) = fake_server(2).await;
+        let client = Client::new(&base, "dev").unwrap().with_token("tok3n");
+        let mut handle = spawn_playback(client, audio_request(), test_options());
+        assert!(handle.send(PlayerControl::Preload(second_track())));
+        let mut seen = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            seen.push(event);
+        }
+        let outcome = handle.task.await.unwrap().unwrap();
+        assert_eq!(outcome.item_id, "item2");
+        assert!(outcome.reached_end, "{outcome:?}");
+
+        let advanced: Vec<_> = seen
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::Advanced {
+                    finished,
+                    next_item_id,
+                } => Some((finished.clone(), next_item_id.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(advanced.len(), 1, "{seen:?}");
+        let (finished, next) = &advanced[0];
+        assert_eq!(finished.item_id, "item1");
+        assert!(finished.reached_end && finished.stopped_reported);
+        assert_eq!(finished.position_ticks, 20_000_000);
+        assert_eq!(next, "item2");
+        let started = seen
+            .iter()
+            .filter(|e| matches!(e, PlaybackEvent::Started { .. }))
+            .count();
+        assert_eq!(started, 2, "one Started per item");
+        assert!(!format!("{seen:?}").contains("tok3n"));
+
+        assert_eq!(
+            starts_and_stops(&log),
+            [
+                ("/Sessions/Playing".to_string(), "item1".to_string()),
+                ("/Sessions/Playing/Stopped".into(), "item1".into()),
+                ("/Sessions/Playing".into(), "item2".into()),
+                ("/Sessions/Playing/Stopped".into(), "item2".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs mpv installed"]
+    async fn skip_to_the_preloaded_item_starts_it_from_the_beginning() {
+        let (base, log) = fake_server(120).await;
+        let client = Client::new(&base, "dev").unwrap().with_token("tok3n");
+        let request = PlayRequest {
+            resume_ticks: Some(30 * 10_000_000),
+            ..audio_request()
+        };
+        let mut handle = spawn_playback(client, request, test_options());
+        let next = async |handle: &mut PlaybackHandle| {
+            tokio::time::timeout(Duration::from_secs(10), handle.events.recv())
+                .await
+                .expect("timed out waiting for a playback event")
+                .expect("playback ended early")
+        };
+        loop {
+            if matches!(next(&mut handle).await, PlaybackEvent::Started { .. }) {
+                break;
+            }
+        }
+        assert!(handle.send(PlayerControl::Preload(second_track())));
+        // let the preload land, then skip
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(handle.send(PlayerControl::SkipToNext));
+        let finished = loop {
+            if let PlaybackEvent::Advanced { finished, .. } = next(&mut handle).await {
+                break finished;
+            }
+        };
+        assert_eq!(finished.item_id, "item1");
+        assert!(!finished.reached_end);
+        let at = ticks_to_seconds(finished.position_ticks);
+        assert!((29.0..40.0).contains(&at), "{at}");
+        // the launch's --start=30 must not apply to the second item
+        let position = loop {
+            if let PlaybackEvent::Position { position, .. } = next(&mut handle).await {
+                break position;
+            }
+        };
+        assert!(position < 5.0, "second item started at {position}");
+
+        assert!(handle.stop());
+        let outcome = handle.task.await.unwrap().unwrap();
+        assert_eq!(outcome.item_id, "item2");
+        assert!(!outcome.reached_end);
+        assert_eq!(
+            starts_and_stops(&log),
+            [
+                ("/Sessions/Playing".to_string(), "item1".to_string()),
+                ("/Sessions/Playing/Stopped".into(), "item1".into()),
+                ("/Sessions/Playing".into(), "item2".into()),
+                ("/Sessions/Playing/Stopped".into(), "item2".into()),
+            ]
+        );
     }
 }

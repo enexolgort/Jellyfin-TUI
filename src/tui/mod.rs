@@ -144,6 +144,8 @@ async fn event_loop(
             Some(event) = rx.recv() => app.handle_event(event),
         };
         effects.extend(app.image_effects());
+        // after Play (which starts the player) so the preload reaches the new one
+        effects.extend(app.preload_effects());
         run_effects(effects, &client, user_id, &tx, &mut playback);
     }
 }
@@ -216,6 +218,8 @@ fn run_effects(
                 if is_audio(&item) {
                     // Music plays from the terminal: no window (not even for cover art).
                     options.extra_args.push("--no-video".into());
+                    // Open the preloaded next track early, so it starts without a gap.
+                    options.extra_args.push("--prefetch-playlist=yes".into());
                 }
                 let mut handle = player::spawn_playback(
                     client.clone(),
@@ -263,6 +267,12 @@ fn run_effects(
                     .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(AppEvent::Image { key, result });
                 });
+            }
+            Effect::Preload { item } => {
+                if let Some(p) = playback.as_ref() {
+                    let request = item.map(|i| Box::new(PlayRequest::from_item(user_id, &i)));
+                    let _ = p.controls.send(PlayerControl::Preload(request));
+                }
             }
             Effect::Control(control) => {
                 if let Some(p) = playback.as_ref() {

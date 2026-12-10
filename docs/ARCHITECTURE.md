@@ -81,6 +81,18 @@ reply with JSON containing `Address` and `Name`.
 4. Report `Playing` → `Progress` every ~10 s and on pause/seek → `Stopped` on exit,
    always with `ItemId`, `MediaSourceId`, `PlaySessionId`, `PositionTicks`.
 
+### Gapless music
+
+- After every update `App::preload_effects()` compares `upcoming()` (what
+  `advance()` would play next, music only) with what mpv has queued and sends
+  `PlayerControl::Preload` to append it (`loadfile <url> append -1
+  start=0,aid=auto,sid=auto`) or `playlist-clear` to drop it.
+- On `start-file` for the preloaded entry the session reports `Stopped` for the
+  old item and `Playing` for the new one, and sends `PlaybackEvent::Advanced`;
+  the app moves its queue without starting a player.
+- Failure anywhere (PlaybackInfo, old mpv without entry ids) leaves the old
+  behaviour: the item ends, the app starts a new mpv for the next one.
+
 ## Desktop integration (MPRIS, Linux)
 
 - `tui::media`: `App::media_state()` is a plain snapshot of what plays; commands

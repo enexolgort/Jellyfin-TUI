@@ -155,6 +155,8 @@ impl Level {
 /// I/O requested by the app, executed by the event loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Tell the running player what to play next without a gap (`None`: nothing).
+    Preload { item: Option<Box<BaseItem>> },
     Fetch {
         level_id: u64,
         source: Source,
@@ -487,6 +489,8 @@ pub struct App {
     pub repeat: Repeat,
     /// The queue in its original order while shuffled.
     unshuffled: Option<Vec<BaseItem>>,
+    /// The item mpv was told to play next without a gap (gapless music).
+    preloaded: Option<String>,
     /// Pseudo-random state for shuffling (xorshift).
     rng: u64,
     /// Posters, covers and photos.
@@ -522,6 +526,7 @@ impl App {
             shuffle: false,
             repeat: Repeat::Off,
             unshuffled: None,
+            preloaded: None,
             rng: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
@@ -881,6 +886,11 @@ impl App {
                 }
             }
             Action::Stop => self.stop_with(AfterStop::Halt),
+            Action::Next if self.preloaded.is_some() => {
+                // the next item is already queued in mpv: switch without restarting it
+                self.after_stop = Some(AfterStop::Next);
+                vec![Effect::Control(PlayerControl::SkipToNext)]
+            }
             Action::Next => self.stop_with(AfterStop::Next),
             Action::Previous => {
                 let position = self.now_playing.as_ref().map_or(0.0, |np| np.position);
@@ -1058,6 +1068,7 @@ impl App {
             .filter(|d| !d.played)
             .map_or(0, |d| d.playback_position_ticks);
         let title = display_title(&item);
+        self.preloaded = None; // a new player has nothing queued
         self.info(if resume > 0 {
             format!(
                 "Resuming “{title}” at {}…",
@@ -1217,6 +1228,10 @@ impl App {
             }
             PlaybackEvent::Warning(w) => self.error(format!("Playback: {w}")),
             PlaybackEvent::Finished(outcome) => return self.on_playback_finished(outcome),
+            PlaybackEvent::Advanced {
+                finished,
+                next_item_id,
+            } => return self.on_advanced(finished, next_item_id),
             PlaybackEvent::Failed(e) => {
                 let title = self.now_playing.take().map(|np| np.title);
                 self.error(format!(
@@ -1235,7 +1250,8 @@ impl App {
         Vec::new()
     }
 
-    fn on_playback_finished(&mut self, outcome: PlaybackOutcome) -> Vec<Effect> {
+    /// Bookkeeping when an item ends: user data, status line. Returns the item.
+    fn record_finished(&mut self, outcome: &PlaybackOutcome) -> Option<BaseItem> {
         let finished = self.now_playing.take();
         let title = finished
             .as_ref()
@@ -1268,7 +1284,74 @@ impl App {
             self.info(format!("Stopped “{title}” at {at}"));
         }
 
-        let finished = finished.map(|np| np.item);
+        finished.map(|np| np.item)
+    }
+
+    /// mpv moved on to the preloaded item by itself (gapless) or after Next.
+    fn on_advanced(&mut self, finished: PlaybackOutcome, next_item_id: String) -> Vec<Effect> {
+        let expected = self.preloaded.take();
+        self.after_stop = None; // a pending Next is done
+        let item = self.record_finished(&finished);
+        let effects = self.advance(item);
+        match effects.as_slice() {
+            // the item the queue says comes next is the one mpv plays: just follow it
+            [Effect::Play { item, .. }]
+                if expected.as_deref() == Some(next_item_id.as_str())
+                    && item.id == next_item_id =>
+            {
+                Vec::new()
+            }
+            _ => {
+                self.error("The play queue got out of step; stopping");
+                self.stop_with(AfterStop::Halt)
+            }
+        }
+    }
+
+    /// What plays after the current item if it ends by itself, when mpv can
+    /// play it without a gap (music only). Mirrors [`App::advance`].
+    fn upcoming(&self) -> Option<BaseItem> {
+        let np = self.now_playing.as_ref()?;
+        if !is_audio(&np.item)
+            || self.pending.is_some()
+            || self.repeat == Repeat::One
+            || !(self.autoplay || self.repeat == Repeat::All)
+        {
+            return None;
+        }
+        let next = match self.queue.first() {
+            Some(next) => next.clone(),
+            // repeat all starts over; unpredictable when it reshuffles
+            None if self.repeat == Repeat::All && !self.shuffle && !self.history.is_empty() => {
+                from_start(self.history[0].clone())
+            }
+            None => return None,
+        };
+        is_audio(&next).then_some(next)
+    }
+
+    /// Keep mpv's preloaded next item in line with the queue (call after every update).
+    pub fn preload_effects(&mut self) -> Vec<Effect> {
+        if self.now_playing.is_none() {
+            self.preloaded = None;
+            return Vec::new();
+        }
+        if self.after_stop.is_some() {
+            return Vec::new(); // stopping or skipping: leave mpv's playlist alone
+        }
+        let next = self.upcoming();
+        let id = next.as_ref().map(|i| i.id.clone());
+        if id == self.preloaded {
+            return Vec::new();
+        }
+        self.preloaded = id;
+        vec![Effect::Preload {
+            item: next.map(|i| Box::new(from_start(i))),
+        }]
+    }
+
+    fn on_playback_finished(&mut self, outcome: PlaybackOutcome) -> Vec<Effect> {
+        let finished = self.record_finished(&outcome);
         match self.after_stop.take() {
             Some(AfterStop::Replace) => match self.pending.take() {
                 Some((item, queue, tracks)) => self.begin(item, queue, tracks),
@@ -2693,5 +2776,122 @@ pub mod tests {
         assert_eq!(app.media_state().repeat, Repeat::One);
         assert_eq!(app.remote(Remote::Stop), [STOP]);
         assert!(ended(&mut app, "t1", false).is_empty());
+    }
+
+    fn preloaded_id(effects: &[Effect]) -> Option<&str> {
+        match effects {
+            [Effect::Preload { item }] => item.as_ref().map(|i| i.id.as_str()),
+            other => panic!("expected one Preload, got {other:?}"),
+        }
+    }
+
+    fn advanced(app: &mut App, finished: &str, next: &str, reached_end: bool) -> Vec<Effect> {
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Advanced {
+            finished: PlaybackOutcome {
+                item_id: finished.into(),
+                position_ticks: 0,
+                runtime_ticks: None,
+                reached_end,
+                method: crate::api::playback::PlayMethod::DirectPlay,
+                error: None,
+                stopped_reported: true,
+            },
+            next_item_id: next.into(),
+        }))
+    }
+
+    #[test]
+    fn gapless_follows_the_queue() {
+        let mut app = showing((0..3).map(track).collect());
+        app.handle_action(Action::Play);
+        assert_eq!(preloaded_id(&app.preload_effects()), Some("t1"));
+        assert!(app.preload_effects().is_empty(), "sent once");
+
+        // mpv moved on by itself: no new player, the queue follows
+        assert!(advanced(&mut app, "t0", "t1", true).is_empty());
+        assert_eq!(app.now_playing.as_ref().unwrap().item_id, "t1");
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(preloaded_id(&app.preload_effects()), Some("t2"));
+
+        // the last track: nothing after it
+        assert!(advanced(&mut app, "t1", "t2", true).is_empty());
+        assert!(
+            app.preload_effects().is_empty(),
+            "the player has nothing queued either"
+        );
+    }
+
+    #[test]
+    fn preload_changes_with_shuffle_repeat_and_autoplay() {
+        let mut app = showing((0..6).map(track).collect());
+        app.rng = 7;
+        app.handle_action(Action::Play);
+        assert_eq!(preloaded_id(&app.preload_effects()), Some("t1"));
+        app.handle_action(Action::ToggleShuffle);
+        let first = app.queue[0].id.clone();
+        if first != "t1" {
+            assert_eq!(preloaded_id(&app.preload_effects()), Some(first.as_str()));
+        }
+        // repeat one replays the same track through a new player: no preload
+        app.repeat = Repeat::One;
+        assert_eq!(preloaded_id(&app.preload_effects()), None);
+        app.repeat = Repeat::Off;
+        app.autoplay = false;
+        assert!(app.preload_effects().is_empty(), "still nothing to preload");
+        app.autoplay = true;
+        assert_eq!(preloaded_id(&app.preload_effects()), Some(first.as_str()));
+    }
+
+    #[test]
+    fn repeat_all_preloads_the_first_track_at_the_end() {
+        let mut app = showing((0..2).map(track).collect());
+        app.handle_action(Action::Play);
+        app.repeat = Repeat::All;
+        app.preload_effects();
+        assert!(advanced(&mut app, "t0", "t1", true).is_empty());
+        assert_eq!(preloaded_id(&app.preload_effects()), Some("t0"));
+        assert!(advanced(&mut app, "t1", "t0", true).is_empty());
+        assert_eq!(app.now_playing.as_ref().unwrap().item_id, "t0");
+        assert_eq!(preloaded_id(&app.preload_effects()), Some("t1"));
+    }
+
+    #[test]
+    fn next_skips_to_the_preloaded_track_in_the_same_player() {
+        let mut app = showing((0..3).map(track).collect());
+        app.handle_action(Action::Play);
+        app.preload_effects();
+        assert_eq!(
+            app.handle_action(Action::Next),
+            [Effect::Control(PlayerControl::SkipToNext)]
+        );
+        assert!(
+            app.preload_effects().is_empty(),
+            "left alone while skipping"
+        );
+        assert!(advanced(&mut app, "t0", "t1", false).is_empty());
+        assert!(app.after_stop.is_none());
+        assert_eq!(app.now_playing.as_ref().unwrap().item_id, "t1");
+
+        // if the player could not skip, it stops and the next track starts as before
+        app.preload_effects();
+        app.handle_action(Action::Next);
+        assert_eq!(played_id(&ended(&mut app, "t1", false)), "t2");
+    }
+
+    #[test]
+    fn an_unexpected_advance_stops_playback() {
+        let mut app = showing((0..3).map(track).collect());
+        app.handle_action(Action::Play);
+        app.preload_effects();
+        assert_eq!(advanced(&mut app, "t0", "t2", true), [STOP]);
+        assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
+    }
+
+    #[test]
+    fn videos_are_not_preloaded() {
+        let mut app = showing(vec![movie(1), movie(2)]);
+        app.handle_action(Action::Play);
+        assert!(app.preload_effects().is_empty());
     }
 }

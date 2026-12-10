@@ -11,6 +11,9 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the title, artist, cover and progress; media keys, the bar and `playerctl`
   control playback (play/pause, next, previous, seek, shuffle, repeat), also
   when the terminal is not focused. `mpris = false` in the config turns it off.
+- Gapless music: one mpv plays the whole album or queue, the next track is
+  loaded ahead of time and starts without a gap. Next (`n`, media key) skips
+  inside the same player, so it is instant too.
 
 ## [0.5.0] - 2026-12-10
 
