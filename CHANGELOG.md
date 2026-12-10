@@ -27,6 +27,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - The project is licensed under the MIT license (`LICENSE`).
+- Continuous integration on GitHub Actions: formatting, clippy and tests on
+  Linux and macOS, the player tests against a real mpv, and the Nix build.
 
 ### Security
 - The token is no longer written to disk when a keyring is available. Sessions
