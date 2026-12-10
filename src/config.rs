@@ -1,7 +1,7 @@
 //! Config file and saved session, stored in the XDG directories.
 //!
 //! - config:  `$XDG_CONFIG_HOME/jellyfin-tui/config.toml` (server, username, device id)
-//! - session: `$XDG_DATA_HOME/jellyfin-tui/session.toml` (access token, mode 0600)
+//! - session: `$XDG_DATA_HOME/jellyfin-tui/session.toml` (mode 0600), see [`crate::session`]
 
 use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+pub use crate::session::Session;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
@@ -47,26 +49,6 @@ impl Default for Config {
             images: true,
             mpris: true,
         }
-    }
-}
-
-/// A logged-in session. Contains a secret: never log it.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct Session {
-    pub server_url: String,
-    pub user_id: String,
-    pub user_name: String,
-    pub access_token: String,
-}
-
-impl std::fmt::Debug for Session {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session")
-            .field("server_url", &self.server_url)
-            .field("user_id", &self.user_id)
-            .field("user_name", &self.user_name)
-            .field("access_token", &"<redacted>")
-            .finish()
     }
 }
 
@@ -120,31 +102,8 @@ impl Config {
     }
 }
 
-impl Session {
-    pub fn load(paths: &Paths) -> Result<Option<Self>> {
-        match fs::read_to_string(&paths.session_file) {
-            Ok(text) => Ok(Some(toml::from_str(&text).with_context(|| {
-                format!("invalid session file {}", paths.session_file.display())
-            })?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", paths.session_file.display())),
-        }
-    }
-
-    pub fn save(&self, paths: &Paths) -> Result<()> {
-        write_file(&paths.session_file, &toml::to_string_pretty(self)?, true)
-    }
-
-    pub fn delete(paths: &Paths) -> Result<()> {
-        match fs::remove_file(&paths.session_file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// Write a file, creating parent dirs. `private` restricts it to the owner (0600 on Unix).
-fn write_file(path: &Path, contents: &str, private: bool) -> Result<()> {
+pub(crate) fn write_file(path: &Path, contents: &str, private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -221,35 +180,6 @@ mod tests {
         assert_eq!(first.device_id, second.device_id);
         assert_eq!(first.device_id.len(), 32);
         assert!(second.mouse);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn session_roundtrip_is_private_and_deletable() {
-        let dir = temp_dir("session");
-        let paths = Paths::in_dir(&dir);
-        assert_eq!(Session::load(&paths).unwrap(), None);
-        let session = Session {
-            server_url: "http://localhost:8096/".into(),
-            user_id: "u1".into(),
-            user_name: "alice".into(),
-            access_token: "secret".into(),
-        };
-        session.save(&paths).unwrap();
-        assert_eq!(Session::load(&paths).unwrap(), Some(session.clone()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&paths.session_file)
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        assert!(!format!("{session:?}").contains("secret"));
-        Session::delete(&paths).unwrap();
-        Session::delete(&paths).unwrap(); // deleting twice is fine
-        assert_eq!(Session::load(&paths).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
     }
 
