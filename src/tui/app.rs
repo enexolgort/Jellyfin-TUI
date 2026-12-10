@@ -9,8 +9,8 @@ use super::keymap::{Command, KeyMap};
 use super::media::{MediaState, MediaTrack, Remote};
 use super::menu::{Mark, Menu, MenuOutcome, MenuRow};
 use super::tracks::{PickerOutcome, TrackPicker};
-use crate::api::items::{ListView, PAGE_SIZE, PlayedFilter, SortField};
-use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
+use crate::api::items::{GenreQuery, ListView, PAGE_SIZE, PlayedFilter, SortField};
+use crate::api::models::{BaseItem, ItemsResult, NameIdPair, TICKS_PER_SECOND, UserItemData};
 use crate::api::playback::TrackChoices;
 use crate::config::Views;
 use crate::player::{PlaybackEvent, PlaybackOutcome, PlayerControl};
@@ -43,6 +43,10 @@ pub enum Source {
     Tracks { album_id: String },
     /// Albums of a music artist.
     ArtistAlbums { artist_id: String },
+    /// The genres used in a library or folder (`/Genres?parentId=`).
+    Genres { parent_id: String },
+    /// What belongs to a genre: albums, or films and series.
+    Genre(GenreQuery),
 }
 
 impl Source {
@@ -54,6 +58,8 @@ impl Source {
                 | Source::Episodes { .. }
                 | Source::Tracks { .. }
                 | Source::ArtistAlbums { .. }
+                | Source::Genres { .. }
+                | Source::Genre(_)
         )
     }
 
@@ -72,6 +78,14 @@ impl Source {
             "MusicArtist" => Some(Source::ArtistAlbums {
                 artist_id: item.id.clone(),
             }),
+            // listed in a library's genres: stay in that library
+            "Genre" | "MusicGenre" => Some(Source::Genre(GenreQuery {
+                genre_id: item.id.clone(),
+                parent_id: match parent {
+                    Source::Genres { parent_id } => Some(parent_id.clone()),
+                    _ => None,
+                },
+            })),
             "Season" => {
                 let series_id = item.series_id.clone().or_else(|| match parent {
                     Source::Seasons { series_id } => Some(series_id.clone()),
@@ -112,6 +126,8 @@ pub fn is_container(item: &BaseItem) -> bool {
                     | "Playlist"
                     | "MusicAlbum"
                     | "MusicArtist"
+                    | "Genre"
+                    | "MusicGenre"
             )
         )
 }
@@ -220,6 +236,8 @@ pub enum MenuKind {
     Sort,
     Filter,
     Genre,
+    /// Which of an item's genres to open.
+    GoToGenre,
 }
 
 /// An open sort / filter menu for the folder `parent_id`.
@@ -230,6 +248,8 @@ pub struct MenuDialog {
     parent_id: String,
     /// The genre names behind the rows of the genre menu.
     genres: Vec<String>,
+    /// The genres behind the rows of the go-to-genre menu.
+    links: Vec<NameIdPair>,
 }
 
 fn sort_rows(view: &ListView) -> Vec<MenuRow> {
@@ -988,6 +1008,8 @@ impl App {
             Action::PlayFromStart => self.play_with(true),
             Action::GoToArtist(from) => self.go_to_artist(from),
             Action::GoToAlbum(from) => self.go_to_album(from),
+            Action::BrowseGenres => self.browse_genres(),
+            Action::GoToGenre(from, index) => self.go_to_genre(from, index),
             Action::SortMenu => self.open_menu(MenuKind::Sort),
             Action::FilterMenu => self.open_menu(MenuKind::Filter),
             Action::ToggleShuffle => {
@@ -1515,6 +1537,78 @@ impl App {
         effects
     }
 
+    /// List the genres of the library shown, or of the library selected on
+    /// the home screen.
+    fn browse_genres(&mut self) -> Vec<Effect> {
+        let Some(level) = self.level() else {
+            return Vec::new();
+        };
+        let target = match &level.source {
+            Source::Children { parent_id, .. } => Some((parent_id.clone(), level.title.clone())),
+            Source::Genres { .. } => {
+                self.focus = Focus::List; // already there
+                return Vec::new();
+            }
+            _ => self
+                .selected_item()
+                .filter(|i| {
+                    matches!(
+                        i.item_type.as_deref(),
+                        Some("CollectionFolder" | "UserView" | "Folder")
+                    )
+                })
+                .map(|i| (i.id.clone(), i.name.clone())),
+        };
+        let Some((parent_id, name)) = target else {
+            self.info("Genres are listed per library: open or select one");
+            return Vec::new();
+        };
+        self.viewer = false;
+        self.push_level(format!("{name} genres"), Source::Genres { parent_id })
+    }
+
+    /// Open a genre of an item: `index` says which, else the only one, else a
+    /// menu to choose.
+    fn go_to_genre(&mut self, from: Option<LinkFrom>, index: Option<usize>) -> Vec<Effect> {
+        let Some(item) = self.link_item(from, |i| !i.genre_links().is_empty()) else {
+            self.info("No genre to go to");
+            return Vec::new();
+        };
+        let genres: Vec<NameIdPair> = item.genre_links().into_iter().cloned().collect();
+        let chosen = match index {
+            Some(i) => genres.get(i).cloned(),
+            None if genres.len() == 1 => genres.first().cloned(),
+            None => {
+                let rows = genres
+                    .iter()
+                    .map(|g| MenuRow::new(g.name.clone(), Mark::None))
+                    .collect();
+                self.menu = Some(MenuDialog {
+                    kind: MenuKind::GoToGenre,
+                    menu: Menu::new("Go to genre", rows),
+                    parent_id: String::new(),
+                    genres: Vec::new(),
+                    links: genres,
+                });
+                return Vec::new();
+            }
+        };
+        chosen.map_or_else(Vec::new, |g| self.open_genre(g))
+    }
+
+    fn open_genre(&mut self, genre: NameIdPair) -> Vec<Effect> {
+        let source = Source::Genre(GenreQuery {
+            genre_id: genre.id,
+            parent_id: None,
+        });
+        if self.level().is_some_and(|l| l.source == source) {
+            self.focus = Focus::List; // already there
+            return Vec::new();
+        }
+        self.viewer = false;
+        self.push_level(genre.name, source)
+    }
+
     /// The folder shown, if its listing can be sorted and filtered.
     fn sortable(&self) -> Option<(String, ListView)> {
         match &self.level()?.source {
@@ -1545,6 +1639,7 @@ impl App {
             menu,
             parent_id,
             genres: Vec::new(),
+            links: Vec::new(),
         });
         Vec::new()
     }
@@ -1583,6 +1678,15 @@ impl App {
         let Some(mut dialog) = self.menu.take() else {
             return Vec::new();
         };
+        if dialog.kind == MenuKind::GoToGenre {
+            return match outcome {
+                MenuOutcome::Chosen(i) => match dialog.links.get(i).cloned() {
+                    Some(genre) => self.open_genre(genre),
+                    None => Vec::new(),
+                },
+                MenuOutcome::Close => Vec::new(),
+            };
+        }
         let Some((parent_id, mut view)) = self.sortable().filter(|(p, _)| *p == dialog.parent_id)
         else {
             return Vec::new(); // the list changed under the menu
@@ -1636,6 +1740,7 @@ impl App {
                 self.reopen_filter(dialog, &view);
                 self.set_view(parent_id, view)
             }
+            (MenuKind::GoToGenre, MenuOutcome::Chosen(_)) => Vec::new(), // handled above
         }
     }
 
@@ -1679,6 +1784,7 @@ impl App {
                     menu: Menu::new("Genre", genre_rows(&view, &genres)).with_selected(current),
                     parent_id,
                     genres,
+                    links: Vec::new(),
                 });
             }
             Err(e) => self.error(format!("Could not load the genres: {e}")),
@@ -3618,5 +3724,136 @@ pub mod tests {
             }),
         });
         assert_eq!(app.level().unwrap().selected, 0, "the playing track");
+    }
+
+    fn genre(id: &str, name: &str) -> crate::api::models::NameIdPair {
+        crate::api::models::NameIdPair {
+            name: name.into(),
+            id: id.into(),
+        }
+    }
+
+    fn genre_item(id: &str, name: &str) -> BaseItem {
+        BaseItem {
+            id: id.into(),
+            name: name.into(),
+            item_type: Some("MusicGenre".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn browse_the_genres_of_a_library_then_open_one() {
+        // from inside the library
+        let mut app = showing(vec![movie(1)]);
+        let fx = app.handle_action(Action::BrowseGenres);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Genres {
+                parent_id: "m1".into()
+            }
+        );
+        assert_eq!(app.level().unwrap().title, "Movies genres");
+        assert!(
+            app.handle_action(Action::BrowseGenres).is_empty(),
+            "already there"
+        );
+        deliver(
+            &mut app,
+            fx,
+            ItemsResult {
+                items: vec![genre_item("g1", "Rock"), genre_item("g2", "Jazz")],
+                total_record_count: 2,
+            },
+        );
+        // opening a genre lists what is in it, in that library
+        app.handle_action(Action::Down);
+        let fx = app.handle_action(Action::Open);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Genre(GenreQuery {
+                genre_id: "g2".into(),
+                parent_id: Some("m1".into()),
+            })
+        );
+        assert_eq!(app.breadcrumb(), "Home › Movies › Movies genres › Jazz");
+        assert!(app.level().unwrap().source.paginated());
+
+        // from the home screen: the selected library
+        let mut app = started();
+        app.handle_action(Action::Down); // Shows
+        let fx = app.handle_action(Action::BrowseGenres);
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Genres {
+                parent_id: "t1".into()
+            }
+        );
+        // somewhere without a library: a message
+        let mut app = showing(vec![linked_track(0)]);
+        let fx = app.handle_action(Action::GoToAlbum(None));
+        deliver(&mut app, fx, page(0, 1, 1));
+        assert!(app.handle_action(Action::BrowseGenres).is_empty());
+        assert!(app.status.as_ref().unwrap().text.contains("per library"));
+    }
+
+    #[test]
+    fn go_to_genre_opens_the_only_one_or_asks_which() {
+        let one = BaseItem {
+            genre_items: vec![genre("g1", "Rock")],
+            ..linked_track(0)
+        };
+        let two = BaseItem {
+            genre_items: vec![genre("g1", "Rock"), genre("g2", "Pop")],
+            ..linked_track(1)
+        };
+        let mut app = showing(vec![one, two, movie(2)]);
+        let rock = Source::Genre(GenreQuery {
+            genre_id: "g1".into(),
+            parent_id: None,
+        });
+        let fx = app.handle_action(Action::GoToGenre(None, None));
+        assert_eq!(fetch_of(&fx).1, rock);
+        assert_eq!(app.level().unwrap().title, "Rock");
+        assert!(
+            app.handle_action(Action::GoToGenre(None, None)).is_empty(),
+            "the genre list has no genres itself"
+        );
+
+        // several: a menu, then the chosen one
+        app.handle_action(Action::Back);
+        app.handle_action(Action::Down);
+        assert!(app.handle_action(Action::GoToGenre(None, None)).is_empty());
+        assert!(app.menu.is_some());
+        app.menu_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Down,
+        ));
+        assert!(app.menu.is_some(), "moving keeps it open");
+        let fx = app.menu_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Enter,
+        ));
+        assert!(app.menu.is_none());
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Genre(GenreQuery {
+                genre_id: "g2".into(),
+                parent_id: None,
+            })
+        );
+        assert_eq!(app.level().unwrap().title, "Pop");
+
+        // a click on a genre link names it directly
+        app.handle_action(Action::Back);
+        let fx = app.handle_action(Action::GoToGenre(Some(LinkFrom::Selected), Some(0)));
+        assert_eq!(fetch_of(&fx).1, rock);
+
+        // no genre: a message
+        app.handle_action(Action::Back);
+        app.handle_action(Action::End); // the movie
+        assert!(
+            app.handle_action(Action::GoToGenre(Some(LinkFrom::Selected), None))
+                .is_empty()
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("No genre"));
     }
 }

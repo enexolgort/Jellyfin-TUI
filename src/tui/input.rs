@@ -40,6 +40,10 @@ pub enum Target {
     AlbumLink(LinkFrom),
     /// The filter button on the list pane.
     FilterButton,
+    /// The genres button on the list pane.
+    GenresButton,
+    /// A genre name in the details pane (which item, which genre).
+    GenreLink(LinkFrom, usize),
 }
 
 impl Target {
@@ -49,11 +53,13 @@ impl Target {
             Target::Details | Target::Button(_) => Some(Pane::Details),
             // the wheel over the photo viewer steps through photos
             Target::Viewer | Target::ViewerButton(_) => Some(Pane::List),
-            Target::SortButton | Target::FilterButton => Some(Pane::List),
-            Target::ArtistLink(LinkFrom::Selected) | Target::AlbumLink(LinkFrom::Selected) => {
-                Some(Pane::Details)
-            }
-            Target::ArtistLink(LinkFrom::Playing) | Target::AlbumLink(LinkFrom::Playing) => None,
+            Target::SortButton | Target::FilterButton | Target::GenresButton => Some(Pane::List),
+            Target::ArtistLink(LinkFrom::Selected)
+            | Target::AlbumLink(LinkFrom::Selected)
+            | Target::GenreLink(LinkFrom::Selected, _) => Some(Pane::Details),
+            Target::ArtistLink(LinkFrom::Playing)
+            | Target::AlbumLink(LinkFrom::Playing)
+            | Target::GenreLink(LinkFrom::Playing, _) => None,
             // the wheel over the help scrolls it
             Target::Help => Some(Pane::List),
             Target::PlayerButton(_) | Target::Progress | Target::SearchButton => None,
@@ -90,6 +96,11 @@ const HELP: &[(&[Command], &str)] = &[
     (
         &[Command::GoToAlbum],
         "go to the album, with the track selected",
+    ),
+    (&[Command::Genres], "browse the genres of the library"),
+    (
+        &[Command::GoToGenre],
+        "go to a genre of the selected (or playing) item",
     ),
     (&[Command::Play], "play (resumes where you left off)"),
     (&[Command::PlayFromStart], "play from the start"),
@@ -227,6 +238,8 @@ pub fn mouse_to_action(
                 Target::ArtistLink(from) => Action::GoToArtist(Some(from)),
                 Target::AlbumLink(from) => Action::GoToAlbum(Some(from)),
                 Target::FilterButton => Action::FilterMenu,
+                Target::GenresButton => Action::BrowseGenres,
+                Target::GenreLink(from, i) => Action::GoToGenre(Some(from), Some(i)),
                 Target::Progress => {
                     let rect = hits.rect_of(Target::Progress)?;
                     let offset = u32::from(event.column.saturating_sub(rect.x));

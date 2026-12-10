@@ -75,6 +75,8 @@ as before.
 | `filter` | `F` | filter menu of the list |
 | `go_to_artist` | `a` | open the artist of the selected item (of the playing track when the player bar has focus) |
 | `go_to_album` | `A` | open the album, with the track selected |
+| `genres` | `e` | list the genres of the library shown (or selected on the home screen) |
+| `go_to_genre` | `E` | open a genre of the selected item (of the playing track when the player bar has focus); a menu when it has several |
 | `refresh` | `r`, `F5` | reload the list |
 | `help` | `?`, `F1` | toggle the help overlay |
 | `quit` | `q` | quit (Ctrl+C always quits too) |

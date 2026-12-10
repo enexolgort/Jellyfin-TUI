@@ -193,6 +193,11 @@ pub enum Action {
     GoToArtist(Option<LinkFrom>),
     /// Open the album of an item (and select the track); `None` as above.
     GoToAlbum(Option<LinkFrom>),
+    /// List the genres of the library shown (or selected on the home screen).
+    BrowseGenres,
+    /// Open a genre of an item: which item as for `GoToArtist`; which genre by
+    /// index, or `None` for the only one / a menu to choose.
+    GoToGenre(Option<LinkFrom>, Option<usize>),
     /// Open the sort menu of the list.
     SortMenu,
     /// Open the filter menu of the list.
