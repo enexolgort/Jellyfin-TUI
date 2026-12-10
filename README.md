@@ -5,7 +5,7 @@
 A terminal client for [Jellyfin](https://jellyfin.org): browse your libraries from the
 keyboard or mouse and play media through `mpv`, with watch progress synced back to the server.
 
-> Status: v0.7.0 — home screen, search, video and music playback with queue and autoplay, track selection, posters and photos, resume or start over, shuffle and repeat, Nix package, gapless music, media keys and status bars (MPRIS), sorting and filters.
+> Status: v0.8.0 — home screen, search, video and music playback with queue and autoplay, track selection, posters and photos, resume or start over, shuffle and repeat, Nix package, gapless music, media keys and status bars (MPRIS), sorting and filters, artist and album links, configurable keys, OS keyring, bitrate limit.
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Requirements (planned)
