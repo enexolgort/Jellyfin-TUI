@@ -69,7 +69,7 @@ async fn run(cli: Cli) -> Result<()> {
         None => match Session::load(&paths)? {
             Some(_) => {
                 let (session, client) = session_client(&paths, &config)?;
-                tui::run(&config, &session, client).await
+                tui::run(&config, &session, client, &paths.views_file).await
             }
             None => {
                 println!("Not logged in. To get started:");

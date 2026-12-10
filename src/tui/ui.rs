@@ -4,7 +4,7 @@
 use super::action::{Button, Focus, PlayerButton, ViewerButton};
 use super::app::{
     App, Level, Repeat, StatusKind, display_title, format_time, is_container, is_photo,
-    resume_seconds,
+    resume_seconds, sort_label,
 };
 use super::images::{ImageEntry, ImageKey, ImageSize};
 use super::input::{BINDINGS, Target};
@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui_image::StatefulImage;
 
-const ACCENT: Color = Color::Yellow;
+pub(crate) const ACCENT: Color = Color::Yellow;
 
 fn pane_block(title: String, focused: bool) -> Block<'static> {
     let (style, border, marker) = if focused {
@@ -63,6 +63,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     if let Some(dialog) = app.tracks.as_mut() {
         dialog.picker.render(frame, frame.area());
+    }
+    if let Some(dialog) = app.menu.as_mut() {
+        dialog.menu.render(frame, frame.area());
     }
     if app.show_help {
         render_help(frame, app);
@@ -144,10 +147,15 @@ fn item_label(item: &BaseItem) -> String {
 fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::List && !app.show_help;
     let title = app.level().map_or("Home".into(), |l| l.title.clone());
+    // " ▶ title " after the corner
+    let title_width = Span::raw(format!(" ▶ {title} ")).width() as u16 + 1;
     let block = pane_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.hits.push(area, Target::List);
+    if let Some(view) = app.list_view() {
+        render_list_buttons(frame, app, area, title_width, &view);
+    }
     app.list_height = (inner.height as usize).max(1);
 
     let Some(level) = app.stack.last_mut() else {
@@ -187,13 +195,79 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// `[⇅ Name ↑ (o)] [⚲ Filter (F)]` on the top border of the list, right-aligned;
+/// shorter labels on narrow panes.
+fn render_list_buttons(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    title_width: u16,
+    view: &crate::api::items::ListView,
+) {
+    let sort_full = format!("[⇅ {} (o)]", sort_label(view));
+    let filter_full = match view.filter_summary() {
+        Some(summary) => format!("[⚲ {summary} (F)]"),
+        None => "[⚲ Filter (F)]".to_string(),
+    };
+    let (sort_short, filter_short) = ("[⇅ o]".to_string(), "[⚲ F]".to_string());
+    let room = area.width.saturating_sub(title_width + 2);
+    let width = |a: &str, b: &str| Span::raw(a).width() as u16 + 1 + Span::raw(b).width() as u16;
+    let Some((sort, filter)) = [
+        (&sort_full, &filter_full),
+        (&sort_short, &filter_full),
+        (&sort_short, &filter_short),
+    ]
+    .into_iter()
+    .find(|(a, b)| width(a, b) <= room) else {
+        return; // too narrow: the o / F keys still work
+    };
+    let filter_width = Span::raw(filter.as_str()).width() as u16;
+    let sort_width = Span::raw(sort.as_str()).width() as u16;
+    let filter_x = area.x + area.width - 1 - filter_width;
+    let sort_x = filter_x - 1 - sort_width;
+    let normal = Style::new().fg(ACCENT);
+    let active = Style::new()
+        .fg(Color::Black)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let filter_style = if view.is_filtered() { active } else { normal };
+    // a space between the two, over the border
+    frame.render_widget(
+        Paragraph::new(" "),
+        Rect::new(sort_x + sort_width, area.y, 1, 1),
+    );
+    for (x, w, text, style, target) in [
+        (sort_x, sort_width, sort, normal, Target::SortButton),
+        (
+            filter_x,
+            filter_width,
+            filter,
+            filter_style,
+            Target::FilterButton,
+        ),
+    ] {
+        let rect = Rect::new(x, area.y, w, 1);
+        frame.render_widget(Paragraph::new(Span::styled(text.as_str(), style)), rect);
+        app.hits.push(rect, target);
+    }
+}
+
 fn empty_message(level: &Level) -> (String, Style) {
+    let filters = match &level.source {
+        crate::tui::app::Source::Children { view, .. } => view.filter_summary(),
+        _ => None,
+    };
     if level.loading {
         ("Loading…".into(), Style::new().fg(Color::DarkGray))
     } else if let Some(e) = &level.error {
         (
             format!("Could not load: {e}\n\nPress r to retry."),
             Style::new().fg(Color::Red),
+        )
+    } else if let Some(filters) = filters {
+        (
+            format!("Nothing matches the filters ({filters}).\n\nPress F to change them."),
+            Style::new().fg(Color::DarkGray),
         )
     } else {
         ("(empty)".into(), Style::new().fg(Color::DarkGray))
@@ -1034,5 +1108,66 @@ mod tests {
             }
             assert!(out.contains("↻ Repeat: all (R)"), "{out}");
         }
+    }
+
+    #[test]
+    fn list_header_has_sort_and_filter_buttons() {
+        let mut app = movies_app();
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("[⇅ Name ↑ (o)] [⚲ Filter (F)]"), "{out}");
+        let sort = app.hits.rect_of(Target::SortButton).unwrap();
+        let filter = app.hits.rect_of(Target::FilterButton).unwrap();
+        assert_eq!(app.hits.at(sort.x + 1, sort.y), Some(Target::SortButton));
+        assert_eq!(
+            app.hits.at(filter.x + 1, filter.y),
+            Some(Target::FilterButton)
+        );
+
+        // the menu opens over everything and is drawn
+        app.handle_action(Action::SortMenu);
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("Sort by") && out.contains("(●) Name"), "{out}");
+
+        // narrow: short labels
+        app.menu = None;
+        let out = draw(&mut app, 60, 24);
+        assert!(out.contains("[⇅ o] [⚲ F]"), "{out}");
+        // the home screen has none
+        let mut home = crate::tui::app::tests::started();
+        let out = draw(&mut home, 110, 24);
+        assert!(!out.contains("(o)]"), "{out}");
+    }
+
+    #[test]
+    fn a_filtered_empty_list_says_so() {
+        use crate::api::models::ItemsResult;
+        let mut app = movies_app();
+        app.handle_action(Action::FilterMenu);
+        let fx = app.menu_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Down,
+        ));
+        assert!(fx.is_empty());
+        let fx = app.menu_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Enter,
+        ));
+        let fetch: Vec<_> = fx
+            .into_iter()
+            .filter(|e| matches!(e, crate::tui::app::Effect::Fetch { .. }))
+            .collect();
+        crate::tui::app::tests::deliver(
+            &mut app,
+            fetch,
+            ItemsResult {
+                items: Vec::new(),
+                total_record_count: 0,
+            },
+        );
+        app.menu = None;
+        let out = draw(&mut app, 110, 24);
+        assert!(
+            out.contains("Nothing matches the filters (Unplayed)"),
+            "{out}"
+        );
+        assert!(out.contains("[⚲ Unplayed (F)]"), "{out}");
     }
 }

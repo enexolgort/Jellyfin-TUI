@@ -17,6 +17,7 @@ pub mod hit;
 pub mod images;
 pub mod input;
 pub mod media;
+pub mod menu;
 #[cfg(target_os = "linux")]
 pub mod mpris;
 pub mod terminal;
@@ -34,11 +35,17 @@ use hit::{ClickTracker, DOUBLE_CLICK};
 use ratatui::crossterm::event::{Event, EventStream, KeyEventKind, MouseEventKind};
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Run the TUI until the user quits.
-pub async fn run(config: &Config, session: &Session, client: Client) -> Result<()> {
+pub async fn run(
+    config: &Config,
+    session: &Session,
+    client: Client,
+    views_file: &Path,
+) -> Result<()> {
     // Ask the terminal which image protocol it speaks before the TUI owns stdin;
     // without an answer (e.g. inside some multiplexers), fall back to half-blocks.
     let picker = config.images.then(|| {
@@ -52,6 +59,7 @@ pub async fn run(config: &Config, session: &Session, client: Client) -> Result<(
     let mut app = App::new(session.server_url.clone(), session.user_name.clone());
     app.autoplay = config.autoplay;
     app.images = images::Images::new(picker);
+    app.views = crate::config::load_views(views_file);
     let mut guard = terminal::TerminalGuard::new(config.mouse)?;
     let result = event_loop(
         &mut guard.terminal,
@@ -59,6 +67,7 @@ pub async fn run(config: &Config, session: &Session, client: Client) -> Result<(
         client,
         &session.user_id,
         config.mpris,
+        views_file,
     )
     .await;
     drop(guard);
@@ -71,6 +80,7 @@ async fn event_loop(
     client: Client,
     user_id: &str,
     mpris: bool,
+    views_file: &Path,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     #[cfg(target_os = "linux")]
@@ -84,7 +94,7 @@ async fn event_loop(
     let mut playback: Option<ActivePlayback> = None;
     let mut effects = app.start();
     effects.extend(app.image_effects());
-    run_effects(effects, &client, user_id, &tx, &mut playback);
+    run_effects(effects, &client, user_id, &tx, &mut playback, views_file);
     let mut redraw = true;
     loop {
         #[cfg(target_os = "linux")]
@@ -108,6 +118,8 @@ async fn event_loop(
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                     if app.tracks.is_some() {
                         app.tracks_key(key)
+                    } else if app.menu.is_some() {
+                        app.menu_key(key)
                     } else if app.search.is_some() {
                         input::text_key(key).map(|k| app.handle_text(k)).unwrap_or_default()
                     } else {
@@ -129,6 +141,7 @@ async fn event_loop(
                             .is_some_and(|t| picker_clicks.click(t, Instant::now()));
                     app.tracks_mouse(mouse, double)
                 }
+                Some(Ok(Event::Mouse(mouse))) if app.menu.is_some() => app.menu_mouse(mouse),
                 Some(Ok(Event::Mouse(mouse))) => {
                     if matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
                         redraw = false;
@@ -146,7 +159,7 @@ async fn event_loop(
         effects.extend(app.image_effects());
         // after Play (which starts the player) so the preload reaches the new one
         effects.extend(app.preload_effects());
-        run_effects(effects, &client, user_id, &tx, &mut playback);
+        run_effects(effects, &client, user_id, &tx, &mut playback, views_file);
     }
 }
 
@@ -200,9 +213,24 @@ fn run_effects(
     user_id: &str,
     tx: &mpsc::UnboundedSender<AppEvent>,
     playback: &mut Option<ActivePlayback>,
+    views_file: &Path,
 ) {
     for effect in effects {
         match effect {
+            Effect::FetchGenres { parent_id } => {
+                let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let result = client
+                        .genres(&user_id, &parent_id)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::Genres { parent_id, result });
+                });
+            }
+            Effect::SaveViews(views) => {
+                // small file; a failure only loses the remembered choice
+                let _ = crate::config::save_views(views_file, &views);
+            }
             Effect::FetchTracks { item_id } => {
                 let (client, user_id, tx) = (client.clone(), user_id.to_string(), tx.clone());
                 tokio::spawn(async move {
@@ -356,8 +384,10 @@ async fn fetch(
         Source::Home => client.user_views(user_id).await.map(home_page),
         Source::Section(section) => fetch_section(client, user_id, *section).await,
         Source::Search { term } => client.search(user_id, term, SECTION_LIMIT).await,
-        Source::Children { parent_id } => {
-            client.items(user_id, parent_id, start_index, limit).await
+        Source::Children { parent_id, view } => {
+            client
+                .items(user_id, parent_id, view, start_index, limit)
+                .await
         }
         Source::Seasons { series_id } => client.seasons(user_id, series_id).await,
         Source::Tracks { album_id } => {

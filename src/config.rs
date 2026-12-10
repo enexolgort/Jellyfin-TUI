@@ -75,6 +75,8 @@ impl std::fmt::Debug for Session {
 pub struct Paths {
     pub config_file: PathBuf,
     pub session_file: PathBuf,
+    /// Sort and filter choices per library / folder.
+    pub views_file: PathBuf,
 }
 
 impl Paths {
@@ -84,6 +86,7 @@ impl Paths {
         Ok(Self {
             config_file: dirs.config_dir().join("config.toml"),
             session_file: dirs.data_dir().join("session.toml"),
+            views_file: dirs.data_dir().join("views.toml"),
         })
     }
 
@@ -92,6 +95,7 @@ impl Paths {
         Self {
             config_file: dir.join("config.toml"),
             session_file: dir.join("session.toml"),
+            views_file: dir.join("views.toml"),
         }
     }
 }
@@ -166,6 +170,37 @@ fn write_file(path: &Path, contents: &str, private: bool) -> Result<()> {
     Ok(())
 }
 
+/// Sort and filter choices, by folder id. Only non-default views are stored.
+pub type Views = std::collections::BTreeMap<String, crate::api::items::ListView>;
+
+#[derive(Default, Serialize, Deserialize)]
+struct ViewsFile {
+    #[serde(default)]
+    views: Views,
+}
+
+/// Saved views; a missing or unreadable file means none (they are only a convenience).
+pub fn load_views(path: &Path) -> Views {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<ViewsFile>(&text).ok())
+        .map(|file| file.views)
+        .unwrap_or_default()
+}
+
+pub fn save_views(path: &Path, views: &Views) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let text = toml::to_string(&ViewsFile {
+        views: views.clone(),
+    })?;
+    // write then rename, so a crash never leaves half a file
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +251,34 @@ mod tests {
         Session::delete(&paths).unwrap(); // deleting twice is fine
         assert_eq!(Session::load(&paths).unwrap(), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn views_round_trip_and_tolerate_a_bad_file() {
+        use crate::api::items::{ListView, PlayedFilter, SortField};
+        let dir = std::env::temp_dir().join(format!("jftui-views-{}", std::process::id()));
+        let path = dir.join("nested").join("views.toml");
+        assert!(load_views(&path).is_empty(), "missing file: no views");
+        let mut views = Views::new();
+        views.insert(
+            "lib1".into(),
+            ListView {
+                sort: SortField::DateAdded,
+                descending: true,
+                played: PlayedFilter::Unplayed,
+                favorites: false,
+                genre: Some("Drama".into()),
+            },
+        );
+        save_views(&path, &views).unwrap();
+        assert_eq!(load_views(&path), views);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("date_added") && text.contains("unplayed"),
+            "{text}"
+        );
+        fs::write(&path, "not [valid").unwrap();
+        assert!(load_views(&path).is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }
