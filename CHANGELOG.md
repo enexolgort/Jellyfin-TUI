@@ -25,6 +25,9 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configured keys. Conflicting keys, unknown actions and unreadable keys are
   reported at startup. Ctrl+C always quits. See `docs/KEYBINDINGS.md`.
 
+### Changed
+- The project is licensed under the MIT license (`LICENSE`).
+
 ### Security
 - The token is no longer written to disk when a keyring is available. Sessions
   saved by older versions are moved into the keyring on the next start, and

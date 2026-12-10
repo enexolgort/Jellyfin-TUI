@@ -121,3 +121,7 @@ home.packages = [ inputs.jellyfin-tui.packages.${pkgs.stdenv.hostPlatform.system
   (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
 - Every user-visible change gets a line in [CHANGELOG.md](CHANGELOG.md) under `Unreleased`.
 - Work happens on short-lived branches (`feat/login`, `fix/resume-offset`) merged into `main`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
