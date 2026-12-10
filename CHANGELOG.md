@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 - Sorting and filters for libraries and folders: [⇅ Sort (o)] and [⚲ Filter (F)]
   on the list header. Sort by name, date added, release date, rating, runtime
