@@ -69,5 +69,5 @@ config or behaviour; patch releases are bug fixes only.
 - [ ] Integration tests against a containerised Jellyfin
 - [x] Nix flake package (Linux, aarch64 macOS)
 - [ ] Other packages / release binaries (AUR, Homebrew…)
-- [ ] A LICENSE (none yet: needed before sharing the code or packaging it publicly)
+- [x] License: MIT
 - [ ] Man page and `--help` complete

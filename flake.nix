@@ -70,6 +70,7 @@
 
           meta = {
             description = "Terminal client for Jellyfin with mpv playback";
+            license = lib.licenses.mit;
             mainProgram = "jellyfin-tui";
             platforms = lib.platforms.linux ++ lib.platforms.darwin;
           };
