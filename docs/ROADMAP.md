@@ -21,7 +21,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Sorting and filters (name, date added, rating…; unplayed, favorites, genre), remembered per library
 - [x] Details pane: overview, year, runtime, rating, played state
 - [x] Vim-style and arrow keys
-- [ ] Configurable keybindings
+- [x] Configurable keybindings (`[keys]` in config.toml, see docs/KEYBINDINGS.md)
 - [x] Mouse: click to select/open, click buttons, scroll wheel in lists, double-click to play
 - [x] Keyboard parity: every clickable element is also reachable by keyboard (see ARCHITECTURE "Input")
 - [x] Visible focus indicator; `Tab`/`Shift+Tab` cycle focus between panes and buttons

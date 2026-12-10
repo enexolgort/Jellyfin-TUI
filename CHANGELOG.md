@@ -6,6 +6,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Configurable keybindings: a `[keys]` table in `config.toml` maps action names
+  (`play`, `next`, `quit`, …) to one key or a list of keys, e.g. `quit = "ctrl+q"`.
+  Buttons, the player bar, the list header, the status bar and the help show the
+  configured keys. Conflicting keys, unknown actions and unreadable keys are
+  reported at startup. Ctrl+C always quits. See `docs/KEYBINDINGS.md`.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

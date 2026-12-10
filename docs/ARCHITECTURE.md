@@ -32,6 +32,10 @@ The app must be fully usable with the keyboard alone **and** clickable with the 
   so a button and its shortcut can never diverge.
 - **Keyboard parity rule.** Nothing may exist that only the mouse can reach. Every button
   shows its shortcut in its label, e.g. `[▶ Play (p)]`.
+- **Configurable keys.** `tui::keymap::KeyMap` (defaults + the config's `[keys]`) maps
+  keys to actions; `input::key_to_action` takes it as an argument, and labels show each
+  action's primary key from it. Every action keeps at least one key, so the parity rule
+  holds with custom keys too. See [KEYBINDINGS.md](KEYBINDINGS.md).
 - **Focus.** Exactly one focused element, always visibly highlighted. `Tab` / `Shift+Tab`
   move focus between panes and buttons; arrows / `j` `k` move inside lists; `Enter`
   activates; `Esc` / `Backspace` goes back; `?` shows all bindings.
