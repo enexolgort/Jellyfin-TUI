@@ -31,6 +31,10 @@ pub enum Target {
     ViewerButton(ViewerButton),
     /// The search button in the header.
     SearchButton,
+    /// The sort button on the list pane.
+    SortButton,
+    /// The filter button on the list pane.
+    FilterButton,
 }
 
 impl Target {
@@ -40,6 +44,7 @@ impl Target {
             Target::Details | Target::Button(_) => Some(Pane::Details),
             // the wheel over the photo viewer steps through photos
             Target::Viewer | Target::ViewerButton(_) => Some(Pane::List),
+            Target::SortButton | Target::FilterButton => Some(Pane::List),
             Target::Help | Target::PlayerButton(_) | Target::Progress | Target::SearchButton => {
                 None
             }
@@ -58,6 +63,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("Enter / → / l", "open (Enter/Space press a focused button)"),
     ("Backspace / Esc / ← / h", "back (Esc closes help first)"),
     ("Tab / Shift+Tab", "cycle focus: list, buttons"),
+    ("o", "sort the list (name, date added, rating…)"),
+    ("F", "filter the list (unplayed, favorites, genre)"),
     ("p", "play (resumes where you left off)"),
     ("P", "play from the start"),
     ("t", "choose audio / subtitles, then play"),
@@ -114,6 +121,8 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
             'b' => Some(Action::Previous),
             's' => Some(Action::Stop),
             '/' => Some(Action::Search),
+            'o' => Some(Action::SortMenu),
+            'F' => Some(Action::FilterMenu),
             'r' => Some(Action::Refresh),
             '?' => Some(Action::Help),
             'q' => Some(Action::Quit),
@@ -190,6 +199,8 @@ pub fn mouse_to_action(
                 Target::ViewerButton(b) => Action::PressViewer(b),
                 Target::Viewer => return None,
                 Target::SearchButton => Action::Search,
+                Target::SortButton => Action::SortMenu,
+                Target::FilterButton => Action::FilterMenu,
                 Target::Progress => {
                     let rect = hits.rect_of(Target::Progress)?;
                     let offset = u32::from(event.column.saturating_sub(rect.x));

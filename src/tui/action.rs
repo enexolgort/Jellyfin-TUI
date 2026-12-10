@@ -152,6 +152,10 @@ pub enum Action {
     Play,
     /// Play ignoring the resume position.
     PlayFromStart,
+    /// Open the sort menu of the list.
+    SortMenu,
+    /// Open the filter menu of the list.
+    FilterMenu,
     TogglePlayed,
     ToggleFavorite,
     /// Player: pause / resume.

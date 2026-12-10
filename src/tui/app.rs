@@ -6,10 +6,12 @@ use super::hit::HitMap;
 use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
 use super::media::{MediaState, MediaTrack, Remote};
+use super::menu::{Mark, Menu, MenuOutcome, MenuRow};
 use super::tracks::{PickerOutcome, TrackPicker};
-use crate::api::items::PAGE_SIZE;
+use crate::api::items::{ListView, PAGE_SIZE, PlayedFilter, SortField};
 use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
 use crate::api::playback::TrackChoices;
+use crate::config::Views;
 use crate::player::{PlaybackEvent, PlaybackOutcome, PlayerControl};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
@@ -27,8 +29,8 @@ pub enum Source {
     Section(Section),
     /// Search results for `term`.
     Search { term: String },
-    /// Children of a folder (`/Items?parentId=`).
-    Children { parent_id: String },
+    /// Children of a folder (`/Items?parentId=`), sorted and filtered by `view`.
+    Children { parent_id: String, view: ListView },
     /// Seasons of a series (`/Shows/{id}/Seasons`).
     Seasons { series_id: String },
     /// Episodes of a season (`/Shows/{id}/Episodes?seasonId=`).
@@ -81,11 +83,13 @@ impl Source {
                     },
                     None => Source::Children {
                         parent_id: item.id.clone(),
+                        view: ListView::default(),
                     },
                 })
             }
             _ if is_container(item) => Some(Source::Children {
                 parent_id: item.id.clone(),
+                view: ListView::default(),
             }),
             _ => None,
         }
@@ -155,6 +159,10 @@ impl Level {
 /// I/O requested by the app, executed by the event loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// List the genres used in a folder (for the filter menu).
+    FetchGenres { parent_id: String },
+    /// Write the saved sort / filter choices.
+    SaveViews(Views),
     /// Tell the running player what to play next without a gap (`None`: nothing).
     Preload { item: Option<Box<BaseItem>> },
     Fetch {
@@ -201,6 +209,70 @@ pub struct ChosenTracks {
 }
 
 /// The open track picker and what it will play.
+/// Which menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Sort,
+    Filter,
+    Genre,
+}
+
+/// An open sort / filter menu for the folder `parent_id`.
+#[derive(Debug, Clone)]
+pub struct MenuDialog {
+    pub kind: MenuKind,
+    pub menu: Menu,
+    parent_id: String,
+    /// The genre names behind the rows of the genre menu.
+    genres: Vec<String>,
+}
+
+fn sort_rows(view: &ListView) -> Vec<MenuRow> {
+    let mut rows: Vec<MenuRow> = SortField::ALL
+        .iter()
+        .map(|f| MenuRow::new(f.label(), Mark::Radio(view.sort == *f)))
+        .collect();
+    rows.push(MenuRow::new("↑ Ascending", Mark::Radio(!view.descending)));
+    rows.push(MenuRow::new("↓ Descending", Mark::Radio(view.descending)));
+    rows
+}
+
+/// Rows of the filter menu, in the order `App::menu_outcome` expects.
+fn filter_rows(view: &ListView) -> Vec<MenuRow> {
+    vec![
+        MenuRow::new("All items", Mark::Radio(view.played == PlayedFilter::All)),
+        MenuRow::new(
+            "Unplayed",
+            Mark::Radio(view.played == PlayedFilter::Unplayed),
+        ),
+        MenuRow::new("Played", Mark::Radio(view.played == PlayedFilter::Played)),
+        MenuRow::new("Favorites only", Mark::Check(view.favorites)),
+        MenuRow::new(
+            format!("Genre: {}", view.genre.as_deref().unwrap_or("any")),
+            Mark::Submenu,
+        ),
+        MenuRow::new("Clear filters", Mark::None),
+        MenuRow::new("Done", Mark::None),
+    ]
+}
+const FILTER_GENRE_ROW: usize = 4;
+
+fn genre_rows(view: &ListView, genres: &[String]) -> Vec<MenuRow> {
+    std::iter::once(MenuRow::new("Any genre", Mark::Radio(view.genre.is_none())))
+        .chain(
+            genres
+                .iter()
+                .map(|g| MenuRow::new(g.clone(), Mark::Radio(view.genre.as_ref() == Some(g)))),
+        )
+        .collect()
+}
+
+/// `Date added ↓` / `Name ↑`.
+pub fn sort_label(view: &ListView) -> String {
+    let arrow = if view.descending { "↓" } else { "↑" };
+    format!("{} {arrow}", view.sort.label())
+}
+
 pub struct TrackDialog {
     pub picker: TrackPicker,
     item: BaseItem,
@@ -439,6 +511,10 @@ pub enum AppEvent {
     },
     /// A command from outside the terminal (media keys, status bar).
     Remote(Remote),
+    Genres {
+        parent_id: String,
+        result: Result<Vec<String>, String>,
+    },
     /// The wait for an image is over; fetch it if it is still wanted.
     ImageDue(ImageKey),
     Image {
@@ -481,6 +557,12 @@ pub struct App {
     pending: Option<(BaseItem, Vec<BaseItem>, Option<ChosenTracks>)>,
     /// The track picker, while open (it takes all input).
     pub tracks: Option<TrackDialog>,
+    /// The sort / filter menu, when open (modal).
+    pub menu: Option<MenuDialog>,
+    /// Saved sort and filter choices, by folder id.
+    pub views: Views,
+    /// The folder whose genres are being fetched.
+    genres_request: Option<String>,
     /// Item (and its queue) whose tracks are being loaded for the picker.
     tracks_request: Option<(BaseItem, Vec<BaseItem>)>,
     /// Play the next item of the queue (or the next episode) when one ends.
@@ -535,6 +617,9 @@ impl App {
             viewer: false,
             search: None,
             tracks: None,
+            menu: None,
+            views: Views::new(),
+            genres_request: None,
             tracks_request: None,
             hits: HitMap::default(),
             list_height: 10,
@@ -588,7 +673,18 @@ impl App {
         self.next_id
     }
 
+    /// `source` with the sort / filter the user saved for that folder.
+    fn with_saved_view(&self, mut source: Source) -> Source {
+        if let Source::Children { parent_id, view } = &mut source
+            && let Some(saved) = self.views.get(parent_id)
+        {
+            *view = saved.clone();
+        }
+        source
+    }
+
     fn push_level(&mut self, title: impl Into<String>, source: Source) -> Vec<Effect> {
+        let source = self.with_saved_view(source);
         let id = self.fresh_id();
         self.stack.push(Level::new(id, title, source));
         self.focus = Focus::List;
@@ -622,6 +718,7 @@ impl App {
     pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
             AppEvent::Remote(command) => self.remote(command),
+            AppEvent::Genres { parent_id, result } => self.on_genres(parent_id, result),
             AppEvent::Playback(event) => {
                 let effects = self.on_playback(event);
                 if self.now_playing.is_none() && matches!(self.focus, Focus::Player(_)) {
@@ -855,6 +952,8 @@ impl App {
             Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
             Action::ChooseTracks => self.choose_tracks(),
             Action::PlayFromStart => self.play_with(true),
+            Action::SortMenu => self.open_menu(MenuKind::Sort),
+            Action::FilterMenu => self.open_menu(MenuKind::Filter),
             Action::ToggleShuffle => {
                 self.set_shuffle(!self.shuffle);
                 let state = if self.shuffle { "on" } else { "off" };
@@ -957,6 +1056,7 @@ impl App {
             return match source {
                 Some(source) if playable => {
                     self.info(format!("Loading “{}”…", item.name));
+                    let source = self.with_saved_view(source);
                     vec![Effect::FetchQueue { source }]
                 }
                 _ => {
@@ -1306,6 +1406,200 @@ impl App {
                 self.stop_with(AfterStop::Halt)
             }
         }
+    }
+
+    /// The folder shown, if its listing can be sorted and filtered.
+    fn sortable(&self) -> Option<(String, ListView)> {
+        match &self.level()?.source {
+            Source::Children { parent_id, view } => Some((parent_id.clone(), view.clone())),
+            _ => None,
+        }
+    }
+
+    /// The sort / filter of the list shown, if it has one.
+    pub fn list_view(&self) -> Option<ListView> {
+        self.sortable().map(|(_, view)| view)
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) -> Vec<Effect> {
+        let Some((parent_id, view)) = self.sortable() else {
+            self.info("Sorting and filters work in libraries and folders");
+            return Vec::new();
+        };
+        let menu = match kind {
+            MenuKind::Sort => {
+                let current = SortField::ALL.iter().position(|f| *f == view.sort);
+                Menu::new("Sort by", sort_rows(&view)).with_selected(current.unwrap_or(0))
+            }
+            _ => Menu::new("Filter", filter_rows(&view)),
+        };
+        self.menu = Some(MenuDialog {
+            kind,
+            menu,
+            parent_id,
+            genres: Vec::new(),
+        });
+        Vec::new()
+    }
+
+    /// A key while a menu is open (menus are modal).
+    pub fn menu_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> Vec<Effect> {
+        let outcome = self.menu.as_mut().and_then(|d| d.menu.handle_key(key));
+        self.menu_outcome(outcome)
+    }
+
+    /// A mouse event while a menu is open: clicks outside close it.
+    pub fn menu_mouse(&mut self, event: MouseEvent) -> Vec<Effect> {
+        let Some(dialog) = self.menu.as_mut() else {
+            return Vec::new();
+        };
+        let outcome = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => dialog.menu.click(event.column, event.row),
+            MouseEventKind::ScrollUp => {
+                dialog.menu.scroll(false);
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                dialog.menu.scroll(true);
+                None
+            }
+            _ => None,
+        };
+        self.menu_outcome(outcome)
+    }
+
+    fn menu_outcome(&mut self, outcome: Option<MenuOutcome>) -> Vec<Effect> {
+        // only a choice or a close changes anything (moving the selection does not)
+        let Some(outcome) = outcome else {
+            return Vec::new();
+        };
+        let Some(mut dialog) = self.menu.take() else {
+            return Vec::new();
+        };
+        let Some((parent_id, mut view)) = self.sortable().filter(|(p, _)| *p == dialog.parent_id)
+        else {
+            return Vec::new(); // the list changed under the menu
+        };
+        match (dialog.kind, outcome) {
+            (MenuKind::Genre, MenuOutcome::Close) => {
+                self.reopen_filter(dialog, &view);
+                Vec::new()
+            }
+            (_, MenuOutcome::Close) => Vec::new(),
+            (MenuKind::Sort, MenuOutcome::Chosen(i)) => {
+                match SortField::ALL.get(i) {
+                    // the same field again flips the order
+                    Some(field) if *field == view.sort => view.descending = !view.descending,
+                    Some(field) => {
+                        view.sort = *field;
+                        view.descending = field.default_descending();
+                    }
+                    None => view.descending = i > SortField::ALL.len(),
+                }
+                self.set_view(parent_id, view)
+            }
+            (MenuKind::Filter, MenuOutcome::Chosen(i)) => {
+                match i {
+                    0 => view.played = PlayedFilter::All,
+                    1 => view.played = PlayedFilter::Unplayed,
+                    2 => view.played = PlayedFilter::Played,
+                    3 => view.favorites = !view.favorites,
+                    FILTER_GENRE_ROW => {
+                        self.menu = Some(dialog);
+                        self.genres_request = Some(parent_id.clone());
+                        self.info("Loading genres…");
+                        return vec![Effect::FetchGenres { parent_id }];
+                    }
+                    5 => {
+                        view = ListView {
+                            sort: view.sort,
+                            descending: view.descending,
+                            ..Default::default()
+                        }
+                    }
+                    _ => return Vec::new(), // Done
+                }
+                // the filter menu stays open so filters can be combined
+                dialog.menu.set_rows(filter_rows(&view));
+                self.menu = Some(dialog);
+                self.set_view(parent_id, view)
+            }
+            (MenuKind::Genre, MenuOutcome::Chosen(i)) => {
+                view.genre = i.checked_sub(1).and_then(|g| dialog.genres.get(g).cloned());
+                self.reopen_filter(dialog, &view);
+                self.set_view(parent_id, view)
+            }
+        }
+    }
+
+    /// Back from the genre menu to the filter menu.
+    fn reopen_filter(&mut self, dialog: MenuDialog, view: &ListView) {
+        self.menu = Some(MenuDialog {
+            kind: MenuKind::Filter,
+            menu: Menu::new("Filter", filter_rows(view)).with_selected(FILTER_GENRE_ROW),
+            genres: Vec::new(),
+            ..dialog
+        });
+    }
+
+    fn on_genres(&mut self, parent_id: String, result: Result<Vec<String>, String>) -> Vec<Effect> {
+        if self.genres_request.as_deref() != Some(parent_id.as_str()) {
+            return Vec::new();
+        }
+        self.genres_request = None;
+        let open = self
+            .menu
+            .as_ref()
+            .is_some_and(|d| d.kind == MenuKind::Filter && d.parent_id == parent_id);
+        let view = self
+            .sortable()
+            .filter(|(p, _)| *p == parent_id)
+            .map(|(_, v)| v);
+        let (true, Some(view)) = (open, view) else {
+            return Vec::new(); // the menu was closed meanwhile
+        };
+        match result {
+            Ok(genres) if genres.is_empty() => self.info("No genres in this library"),
+            Ok(genres) => {
+                self.status = None;
+                let current = view
+                    .genre
+                    .as_ref()
+                    .and_then(|g| genres.iter().position(|x| x == g))
+                    .map_or(0, |i| i + 1);
+                self.menu = Some(MenuDialog {
+                    kind: MenuKind::Genre,
+                    menu: Menu::new("Genre", genre_rows(&view, &genres)).with_selected(current),
+                    parent_id,
+                    genres,
+                });
+            }
+            Err(e) => self.error(format!("Could not load the genres: {e}")),
+        }
+        Vec::new()
+    }
+
+    /// Show the current folder with `view`, and remember it for that folder.
+    fn set_view(&mut self, parent_id: String, view: ListView) -> Vec<Effect> {
+        let Some(level) = self.level_mut() else {
+            return Vec::new();
+        };
+        match &mut level.source {
+            Source::Children { view: current, .. } if *current != view => *current = view.clone(),
+            _ => return Vec::new(), // nothing changed
+        }
+        if view.is_default() {
+            self.views.remove(&parent_id);
+        } else {
+            self.views.insert(parent_id, view.clone());
+        }
+        let mut effects = self.refresh();
+        let filters = view
+            .filter_summary()
+            .map_or_else(|| "no filters".to_string(), |f| format!("filter: {f}"));
+        self.info(format!("Sorted by {} · {filters}", sort_label(&view)));
+        effects.push(Effect::SaveViews(self.views.clone()));
+        effects
     }
 
     /// What plays after the current item if it ends by itself, when mpv can
@@ -1804,7 +2098,8 @@ pub mod tests {
         assert_eq!(
             fetch_of(&fx).1,
             Source::Children {
-                parent_id: "t1".into()
+                parent_id: "t1".into(),
+                view: ListView::default(),
             }
         );
         assert!(app.level().unwrap().loading);
@@ -1982,7 +2277,8 @@ pub mod tests {
         assert_eq!(
             fetch_of(&fx).1,
             Source::Children {
-                parent_id: "t1".into()
+                parent_id: "t1".into(),
+                view: ListView::default(),
             }
         );
         app.handle_action(Action::Back);
@@ -2168,7 +2464,7 @@ pub mod tests {
     }
 
     /// An app showing `items` one level below the libraries.
-    fn showing(items: Vec<BaseItem>) -> App {
+    pub fn showing(items: Vec<BaseItem>) -> App {
         let mut app = started();
         let fx = app.handle_action(Action::Open);
         let total = items.len() as u32;
@@ -2893,5 +3189,207 @@ pub mod tests {
         let mut app = showing(vec![movie(1), movie(2)]);
         app.handle_action(Action::Play);
         assert!(app.preload_effects().is_empty());
+    }
+
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn menu_press(app: &mut App, code: KeyCode) -> Vec<Effect> {
+        app.menu_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Move the open menu to `row` and choose it.
+    fn choose(app: &mut App, row: usize) -> Vec<Effect> {
+        menu_press(app, KeyCode::Home);
+        for _ in 0..row {
+            menu_press(app, KeyCode::Down);
+        }
+        menu_press(app, KeyCode::Enter)
+    }
+
+    fn fetched_view(effects: &[Effect]) -> ListView {
+        let fetch = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Fetch {
+                    source: Source::Children { view, .. },
+                    start_index: 0,
+                    ..
+                } => Some(view.clone()),
+                _ => None,
+            })
+            .expect("a fresh fetch of the folder");
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::SaveViews(_))),
+            "saved: {effects:?}"
+        );
+        fetch
+    }
+
+    fn menu_kind(app: &App) -> Option<MenuKind> {
+        app.menu.as_ref().map(|d| d.kind)
+    }
+
+    #[test]
+    fn sort_menu_sorts_on_the_server_and_flips_the_order() {
+        let mut app = showing((0..3).map(movie).collect());
+        let (parent, _) = app.sortable().unwrap();
+        app.handle_action(Action::SortMenu);
+        assert_eq!(menu_kind(&app), Some(MenuKind::Sort));
+        let rows = app.menu.as_ref().unwrap().menu.rows();
+        assert_eq!(rows[0], MenuRow::new("Name", Mark::Radio(true)));
+        assert_eq!(rows.len(), SortField::ALL.len() + 2);
+
+        let view = fetched_view(&choose(&mut app, 1));
+        assert_eq!((view.sort, view.descending), (SortField::DateAdded, true));
+        assert!(app.menu.is_none(), "sorting closes the menu");
+        assert!(app.level().unwrap().loading && app.level().unwrap().items.is_empty());
+        assert_eq!(app.views.get(&parent), Some(&view));
+        assert!(app.status.as_ref().unwrap().text.contains("Date added ↓"));
+
+        // the same field again flips the order; the order rows set it directly
+        app.handle_action(Action::SortMenu);
+        assert_eq!(
+            app.menu.as_ref().unwrap().menu.selected(),
+            1,
+            "opens on the current field"
+        );
+        assert!(!fetched_view(&menu_press(&mut app, KeyCode::Enter)).descending);
+        app.handle_action(Action::SortMenu);
+        assert!(fetched_view(&choose(&mut app, SortField::ALL.len() + 1)).descending);
+
+        // back to the default: forgotten
+        app.handle_action(Action::SortMenu);
+        assert!(fetched_view(&choose(&mut app, 0)).is_default());
+        assert!(app.views.is_empty());
+        // choosing what is already set does nothing
+        app.handle_action(Action::SortMenu);
+        assert!(choose(&mut app, SortField::ALL.len()).is_empty());
+    }
+
+    #[test]
+    fn filters_combine_and_the_menu_stays_open() {
+        let mut app = showing((0..3).map(movie).collect());
+        app.handle_action(Action::FilterMenu);
+        let view = fetched_view(&choose(&mut app, 1));
+        assert_eq!(view.played, PlayedFilter::Unplayed);
+        assert_eq!(menu_kind(&app), Some(MenuKind::Filter));
+        let view = fetched_view(&choose(&mut app, 3));
+        assert!(view.favorites && view.played == PlayedFilter::Unplayed);
+        let rows = app.menu.as_ref().unwrap().menu.rows();
+        assert_eq!(rows[1].mark, Mark::Radio(true));
+        assert_eq!(rows[3].mark, Mark::Check(true));
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Unplayed · Favorites")
+        );
+
+        // Done closes, Clear resets the filters but keeps the sort
+        assert!(choose(&mut app, 6).is_empty());
+        assert!(app.menu.is_none());
+        app.handle_action(Action::SortMenu);
+        choose(&mut app, 2);
+        app.handle_action(Action::FilterMenu);
+        let view = fetched_view(&choose(&mut app, 5));
+        assert!(!view.is_filtered());
+        assert_eq!(view.sort, SortField::ReleaseDate);
+        assert!(menu_press(&mut app, KeyCode::Esc).is_empty());
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn genre_submenu_loads_genres_and_returns_to_the_filters() {
+        let mut app = showing((0..3).map(movie).collect());
+        let (parent, _) = app.sortable().unwrap();
+        app.handle_action(Action::FilterMenu);
+        assert_eq!(
+            choose(&mut app, FILTER_GENRE_ROW),
+            [Effect::FetchGenres {
+                parent_id: parent.clone()
+            }]
+        );
+        // a stale answer is ignored
+        app.handle_event(AppEvent::Genres {
+            parent_id: "other".into(),
+            result: Ok(vec!["X".into()]),
+        });
+        assert_eq!(menu_kind(&app), Some(MenuKind::Filter));
+        app.handle_event(AppEvent::Genres {
+            parent_id: parent.clone(),
+            result: Ok(vec!["Action".into(), "Drama".into()]),
+        });
+        assert_eq!(menu_kind(&app), Some(MenuKind::Genre));
+        let view = fetched_view(&choose(&mut app, 2));
+        assert_eq!(view.genre.as_deref(), Some("Drama"));
+        assert_eq!(
+            menu_kind(&app),
+            Some(MenuKind::Filter),
+            "back to the filters"
+        );
+        let menu = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(menu.selected(), FILTER_GENRE_ROW);
+        assert_eq!(menu.rows()[FILTER_GENRE_ROW].label, "Genre: Drama");
+
+        // Esc in the genre menu goes back too; errors keep the filter menu open
+        choose(&mut app, FILTER_GENRE_ROW);
+        app.handle_event(AppEvent::Genres {
+            parent_id: parent.clone(),
+            result: Ok(vec!["Drama".into()]),
+        });
+        assert_eq!(
+            app.menu.as_ref().unwrap().menu.selected(),
+            1,
+            "opens on the current genre"
+        );
+        menu_press(&mut app, KeyCode::Esc);
+        assert_eq!(menu_kind(&app), Some(MenuKind::Filter));
+        choose(&mut app, FILTER_GENRE_ROW);
+        app.handle_event(AppEvent::Genres {
+            parent_id: parent,
+            result: Err("boom".into()),
+        });
+        assert_eq!(menu_kind(&app), Some(MenuKind::Filter));
+        assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
+    }
+
+    #[test]
+    fn saved_views_apply_when_a_folder_is_opened_again() {
+        let mut app = showing((0..3).map(movie).collect());
+        app.handle_action(Action::SortMenu);
+        choose(&mut app, 3); // rating
+        app.handle_action(Action::Back);
+        let fx = app.handle_action(Action::Open);
+        match fetch_of(&fx).1 {
+            Source::Children { view, .. } => assert_eq!(view.sort, SortField::Rating),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn menus_only_where_lists_can_be_sorted() {
+        let mut app = started();
+        app.handle_action(Action::SortMenu);
+        assert!(app.menu.is_none(), "the home screen has a fixed order");
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("libraries and folders")
+        );
+
+        let mut app = showing((0..3).map(movie).collect());
+        app.handle_action(Action::FilterMenu);
+        // a click outside closes it
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.menu_mouse(click).is_empty());
+        assert!(app.menu.is_none());
     }
 }
