@@ -81,6 +81,16 @@ reply with JSON containing `Address` and `Name`.
 4. Report `Playing` → `Progress` every ~10 s and on pause/seek → `Stopped` on exit,
    always with `ItemId`, `MediaSourceId`, `PlaySessionId`, `PositionTicks`.
 
+### Sorting and filters
+
+- `Source::Children { parent_id, view: ListView }`: the view travels with the
+  source, so paging, refresh and "play the whole folder" all use it.
+  `ListView::apply` turns it into `sortBy`, `sortOrder`, `filters`, `genres`.
+- `tui::menu::Menu` is a generic modal list (keys + mouse) returning the chosen
+  row; `App::menu_outcome` gives the rows meaning (sort, filter, genre).
+- Non-default views are saved in `views.toml` (data dir) via `Effect::SaveViews`
+  and applied by `App::with_saved_view` when a folder opens.
+
 ### Gapless music
 
 - After every update `App::preload_effects()` compares `upcoming()` (what

@@ -18,7 +18,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] TUI shell: header, list pane, details pane, status bar, help overlay (`?`)
 - [x] Navigate library → (series → season →) items; `Enter` opens, `Backspace` goes up
 - [x] Paginated item lists: `GET /Items?ParentId=…&StartIndex=…&Limit=…`
-- [ ] Sorting and filters (name, date added, played/unplayed)
+- [x] Sorting and filters (name, date added, rating…; unplayed, favorites, genre), remembered per library
 - [x] Details pane: overview, year, runtime, rating, played state
 - [x] Vim-style and arrow keys
 - [ ] Configurable keybindings

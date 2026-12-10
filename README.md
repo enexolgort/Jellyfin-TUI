@@ -31,6 +31,13 @@ images = true     # posters, covers and photos in the terminal
 mpris = true      # show what plays in status bars, control it with media keys (Linux)
 ```
 
+### Sorting and filters
+
+In a library or folder, `o` (or the [⇅ …] button on the list) chooses the sort
+order and `F` (or [⚲ Filter]) shows only unplayed / played items, favorites, or
+a genre. The server does the sorting, so it stays fast on large libraries, and
+the choice is remembered per library in `~/.local/share/jellyfin-tui/views.toml`.
+
 ### Media keys and status bars (Linux)
 
 jellyfin-tui registers as an MPRIS player (`org.mpris.MediaPlayer2.jellyfin_tui`),
