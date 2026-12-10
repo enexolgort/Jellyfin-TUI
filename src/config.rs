@@ -27,6 +27,9 @@ pub struct Config {
     /// Show posters, covers and photos in the terminal.
     #[serde(default = "default_true")]
     pub images: bool,
+    /// Tell the desktop what plays (MPRIS on Linux): status bars, media keys, playerctl.
+    #[serde(default = "default_true")]
+    pub mpris: bool,
 }
 
 fn default_true() -> bool {
@@ -42,6 +45,7 @@ impl Default for Config {
             mouse: true,
             autoplay: true,
             images: true,
+            mpris: true,
         }
     }
 }
