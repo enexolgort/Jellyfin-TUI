@@ -81,6 +81,19 @@ reply with JSON containing `Address` and `Name`.
 4. Report `Playing` → `Progress` every ~10 s and on pause/seek → `Stopped` on exit,
    always with `ItemId`, `MediaSourceId`, `PlaySessionId`, `PositionTicks`.
 
+## Desktop integration (MPRIS, Linux)
+
+- `tui::media`: `App::media_state()` is a plain snapshot of what plays; commands
+  from outside arrive as `AppEvent::Remote` and go through `App::remote`, which
+  reuses the keyboard actions (Next/Previous follow the queue, shuffle, repeat).
+- `tui::mpris`: a tokio task owns the D-Bus server (`mpris-server` / `zbus`). It
+  diffs snapshots into `PropertiesChanged`, emits `Seeked` when the position
+  jumps, and answers `Position` by extrapolating from the last report.
+- The cover is fetched once per track, re-encoded as PNG into `$XDG_RUNTIME_DIR`
+  and shared as `file://` (a server URL would need the token, and the bus is
+  readable by every app). The file is deleted on track change and on exit.
+- No session bus (SSH, headless): the task just ends; the TUI works as before.
+
 ## Security
 
 - Never log tokens or full stream URLs (they embed `api_key`).
@@ -91,4 +104,6 @@ reply with JSON containing `Address` and `Name`.
 
 - Unit: api models deserialising captured JSON fixtures; app state transitions.
 - Integration: `docker run jellyfin/jellyfin` with a tiny sample library, run in CI.
+- D-Bus: `JELLYFIN_TUI_DBUS_TEST=1 dbus-run-session -- cargo test -- --ignored mpris`
+  drives the MPRIS server with `playerctl` on a private bus (never the desktop's).
 - Manual: a checklist per release (login, browse, play, resume, mark played).

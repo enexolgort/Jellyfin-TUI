@@ -79,6 +79,8 @@ pub struct BaseItem {
     /// Music: album name and album artist.
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    /// Track artists (music).
+    pub artists: Vec<String>,
     /// Image type (`Primary`, `Backdrop`…) → cache tag. Needs `enableImageTypes`.
     pub image_tags: Option<std::collections::HashMap<String, String>>,
     /// Music: the album a track belongs to, and whether that album has a cover.

@@ -5,6 +5,7 @@
 //! - `hit` — reusable hit-testing and double-click detection
 //! - `app` — state and transitions (`App::handle_action`), no I/O
 //! - `ui` — rendering
+//! - `media` / `mpris` — playback seen and controlled from the desktop (Linux)
 //! - `terminal` — raw mode / alternate screen / mouse capture, restored on exit and panic
 //!
 //! Network calls run as tokio tasks and report back over a channel, so rendering
@@ -15,6 +16,9 @@ pub mod app;
 pub mod hit;
 pub mod images;
 pub mod input;
+pub mod media;
+#[cfg(target_os = "linux")]
+pub mod mpris;
 pub mod terminal;
 pub mod tracks;
 pub mod ui;
@@ -49,7 +53,14 @@ pub async fn run(config: &Config, session: &Session, client: Client) -> Result<(
     app.autoplay = config.autoplay;
     app.images = images::Images::new(picker);
     let mut guard = terminal::TerminalGuard::new(config.mouse)?;
-    let result = event_loop(&mut guard.terminal, &mut app, client, &session.user_id).await;
+    let result = event_loop(
+        &mut guard.terminal,
+        &mut app,
+        client,
+        &session.user_id,
+        config.mpris,
+    )
+    .await;
     drop(guard);
     result
 }
@@ -59,8 +70,13 @@ async fn event_loop(
     app: &mut App,
     client: Client,
     user_id: &str,
+    mpris: bool,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    #[cfg(target_os = "linux")]
+    let mpris = mpris.then(|| mpris::Mpris::spawn(client.clone(), tx.clone()));
+    #[cfg(not(target_os = "linux"))]
+    let _ = mpris;
     let mut events = EventStream::new();
     let mut clicks = ClickTracker::new(DOUBLE_CLICK);
     let mut picker_clicks = ClickTracker::new(DOUBLE_CLICK);
@@ -71,11 +87,19 @@ async fn event_loop(
     run_effects(effects, &client, user_id, &tx, &mut playback);
     let mut redraw = true;
     loop {
+        #[cfg(target_os = "linux")]
+        if let Some(mpris) = &mpris {
+            mpris.update(app.media_state());
+        }
         if redraw {
             terminal.draw(|frame| ui::render(frame, app))?;
         }
         if app.should_quit {
             stop_playback(playback.take()).await;
+            #[cfg(target_os = "linux")]
+            if let Some(mpris) = mpris {
+                mpris.close().await;
+            }
             return Ok(());
         }
         redraw = true;

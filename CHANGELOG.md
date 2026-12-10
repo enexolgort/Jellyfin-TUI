@@ -6,6 +6,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Desktop integration (Linux, MPRIS): status bars such as Quickshell or Waybar show
+  the title, artist, cover and progress; media keys, the bar and `playerctl`
+  control playback (play/pause, next, previous, seek, shuffle, repeat), also
+  when the terminal is not focused. `mpris = false` in the config turns it off.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added

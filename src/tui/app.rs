@@ -5,6 +5,7 @@ use super::action::{Action, Button, Focus, Pane};
 use super::hit::HitMap;
 use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
+use super::media::{MediaState, MediaTrack, Remote};
 use super::tracks::{PickerOutcome, TrackPicker};
 use crate::api::items::PAGE_SIZE;
 use crate::api::models::{BaseItem, ItemsResult, TICKS_PER_SECOND, UserItemData};
@@ -434,6 +435,8 @@ pub enum AppEvent {
         item_id: String,
         result: Result<TrackChoices, String>,
     },
+    /// A command from outside the terminal (media keys, status bar).
+    Remote(Remote),
     /// The wait for an image is over; fetch it if it is still wanted.
     ImageDue(ImageKey),
     Image {
@@ -613,6 +616,7 @@ impl App {
     /// Apply a result from a background task.
     pub fn handle_event(&mut self, event: AppEvent) -> Vec<Effect> {
         match event {
+            AppEvent::Remote(command) => self.remote(command),
             AppEvent::Playback(event) => {
                 let effects = self.on_playback(event);
                 if self.now_playing.is_none() && matches!(self.focus, Focus::Player(_)) {
@@ -1088,6 +1092,90 @@ impl App {
     }
 
     /// Stop the player; `after` decides what happens when it has stopped.
+    /// Playback as other apps should see it.
+    pub fn media_state(&self) -> MediaState {
+        let track = self.now_playing.as_ref().map(|np| {
+            let item = &np.item;
+            let audio = is_audio(item);
+            let artists = if audio {
+                if item.artists.is_empty() {
+                    item.album_artist.iter().cloned().collect()
+                } else {
+                    item.artists.clone()
+                }
+            } else {
+                item.series_name.iter().cloned().collect()
+            };
+            MediaTrack {
+                item_id: np.item_id.clone(),
+                title: if audio {
+                    item.name.clone()
+                } else {
+                    display_title(item)
+                },
+                artists,
+                album: if audio { item.album.clone() } else { None },
+                album_artists: if audio {
+                    item.album_artist.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                },
+                track_number: if audio { item.index_number } else { None },
+                duration: np.duration,
+                art_item_id: item.image_item_id().map(str::to_string),
+            }
+        });
+        MediaState {
+            paused: self.now_playing.as_ref().is_some_and(|np| np.paused),
+            position: self.now_playing.as_ref().map_or(0.0, |np| np.position),
+            track,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        }
+    }
+
+    /// Apply a command from outside the terminal.
+    pub fn remote(&mut self, command: Remote) -> Vec<Effect> {
+        match command {
+            Remote::Shuffle(on) => {
+                if on != self.shuffle {
+                    self.set_shuffle(on);
+                }
+                Vec::new()
+            }
+            Remote::Repeat(repeat) => {
+                self.repeat = repeat;
+                Vec::new()
+            }
+            // nothing playing: keys from outside are not worth an error message
+            _ if self.now_playing.is_none() => Vec::new(),
+            Remote::Play => self.control(PlayerControl::SetPause(false)),
+            Remote::Pause => self.control(PlayerControl::SetPause(true)),
+            Remote::PlayPause => self.handle_action(Action::TogglePause),
+            Remote::Stop => self.handle_action(Action::Stop),
+            Remote::Next => self.handle_action(Action::Next),
+            Remote::Previous => self.handle_action(Action::Previous),
+            Remote::SeekBy(seconds) => self.control(PlayerControl::Seek {
+                seconds,
+                relative: true,
+            }),
+            Remote::SeekTo { item_id, seconds } => {
+                let current = self
+                    .now_playing
+                    .as_ref()
+                    .is_some_and(|np| np.item_id == item_id);
+                if current {
+                    self.control(PlayerControl::Seek {
+                        seconds: seconds.max(0.0),
+                        relative: false,
+                    })
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
     fn stop_with(&mut self, after: AfterStop) -> Vec<Effect> {
         if self.now_playing.is_none() {
             self.info("Nothing is playing");
@@ -2503,6 +2591,107 @@ pub mod tests {
         app.autoplay = false;
         assert_eq!(played_id(&ended(&mut app, "t0", true)), "t1");
         app.handle_action(Action::Stop);
+        assert!(ended(&mut app, "t1", false).is_empty());
+    }
+
+    fn at(app: &mut App, position: f64, paused: bool) {
+        app.handle_event(AppEvent::Playback(PlaybackEvent::Position {
+            position,
+            duration: Some(200.0),
+            paused,
+        }));
+    }
+
+    #[test]
+    fn media_state_describes_what_plays() {
+        let mut app = showing((0..3).map(track).collect());
+        assert_eq!(app.media_state(), MediaState::default(), "nothing plays");
+
+        app.handle_action(Action::Play);
+        at(&mut app, 42.0, true);
+        let state = app.media_state();
+        let t = state.track.expect("a track");
+        assert_eq!(t.item_id, "t0");
+        assert_eq!(t.title, "Track 0", "music: the bare track name");
+        assert_eq!(
+            t.artists,
+            ["Band"],
+            "album artist when there are no track artists"
+        );
+        assert_eq!(t.track_number, Some(0));
+        assert_eq!(t.duration, Some(200.0));
+        assert_eq!(state.position, 42.0);
+        assert!(state.paused);
+
+        let episode = BaseItem {
+            id: "e1".into(),
+            name: "Pilot".into(),
+            item_type: Some("Episode".into()),
+            series_name: Some("Show".into()),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let mut app = showing(vec![episode]);
+        app.handle_action(Action::Play);
+        let t = app.media_state().track.unwrap();
+        assert_eq!(t.title, "Show · S1E1 · Pilot");
+        assert_eq!(t.artists, ["Show"]);
+        assert_eq!(t.album, None);
+        assert_eq!(t.track_number, None, "episode numbers are in the title");
+    }
+
+    #[test]
+    fn remote_commands_drive_playback_like_the_keys() {
+        let mut app = showing((0..3).map(track).collect());
+        // nothing playing: ignored quietly
+        assert!(app.remote(Remote::PlayPause).is_empty());
+        assert!(app.status.is_none());
+
+        app.handle_action(Action::Play);
+        assert_eq!(
+            app.remote(Remote::Pause),
+            [Effect::Control(PlayerControl::SetPause(true))]
+        );
+        assert_eq!(
+            app.remote(Remote::PlayPause),
+            [Effect::Control(PlayerControl::TogglePause)]
+        );
+        assert_eq!(
+            app.remote(Remote::SeekBy(-5.0)),
+            [Effect::Control(PlayerControl::Seek {
+                seconds: -5.0,
+                relative: true
+            })]
+        );
+        // absolute seek only for the item that still plays
+        assert!(
+            app.remote(Remote::SeekTo {
+                item_id: "t2".into(),
+                seconds: 3.0
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            app.remote(Remote::SeekTo {
+                item_id: "t0".into(),
+                seconds: 30.0
+            }),
+            [Effect::Control(PlayerControl::Seek {
+                seconds: 30.0,
+                relative: false
+            })]
+        );
+
+        // Next goes through the queue, as the n key does
+        assert_eq!(app.remote(Remote::Next), [STOP]);
+        assert_eq!(played_id(&ended(&mut app, "t0", false)), "t1");
+
+        app.remote(Remote::Shuffle(true));
+        assert!(app.shuffle);
+        app.remote(Remote::Repeat(Repeat::One));
+        assert_eq!(app.media_state().repeat, Repeat::One);
+        assert_eq!(app.remote(Remote::Stop), [STOP]);
         assert!(ended(&mut app, "t1", false).is_empty());
     }
 }

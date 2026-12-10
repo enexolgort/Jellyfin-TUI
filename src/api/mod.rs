@@ -6,7 +6,7 @@ pub mod library; // home screen + user actions: resume, next up, latest, search,
 pub mod models;
 pub mod playback; // PlaybackInfo, stream URLs, progress reporting (player agent)
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
 use anyhow::{Context, Result, anyhow, bail};
 use models::*;

@@ -28,7 +28,18 @@ Config lives in `~/.config/jellyfin-tui/config.toml`:
 mouse = true      # mouse support in the interface
 autoplay = true   # play the next track / episode when one ends
 images = true     # posters, covers and photos in the terminal
+mpris = true      # show what plays in status bars, control it with media keys (Linux)
 ```
+
+### Media keys and status bars (Linux)
+
+jellyfin-tui registers as an MPRIS player (`org.mpris.MediaPlayer2.jellyfin_tui`),
+like other music players. Status bars (Quickshell, Waybar, …) show the title,
+artist, cover and progress, and play/pause, next, previous and seek work from
+them, from `playerctl`, and from your keyboard's media keys, even when the
+terminal is not focused. Media keys reach it if your desktop sends them to
+MPRIS players; most do, and on a bare compositor the usual bindings are
+`playerctl play-pause`, `playerctl next` and `playerctl previous`.
 
 Before committing: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
 
