@@ -38,7 +38,7 @@ pub struct Route {
     pub path: String,
     pub status: u16,
     pub content_type: String,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl Route {
@@ -49,7 +49,7 @@ impl Route {
             path: path.to_string(),
             status: 200,
             content_type: "application/json; charset=utf-8".into(),
-            body: body.to_string(),
+            body: body.as_bytes().to_vec(),
         }
     }
 
@@ -57,7 +57,17 @@ impl Route {
     pub fn status(method: &str, path: &str, status: u16) -> Self {
         Self {
             status,
-            body: String::new(),
+            body: Vec::new(),
+            ..Self::json(method, path, "")
+        }
+    }
+
+    /// `200 OK` with a binary body, e.g. an image.
+    #[allow(dead_code)]
+    pub fn bytes(method: &str, path: &str, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            content_type: content_type.into(),
+            body,
             ..Self::json(method, path, "")
         }
     }
@@ -238,15 +248,16 @@ async fn handle(
     });
 
     let (status, content_type, body) = match route {
-        Some(r) => (r.status, r.content_type.as_str(), r.body.as_str()),
-        None => (404, "text/plain", "no route"),
+        Some(r) => (r.status, r.content_type.as_str(), r.body.as_slice()),
+        None => (404, "text/plain", b"no route".as_slice()),
     };
-    let response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len(),
     );
-    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
     stream.shutdown().await
 }
 
