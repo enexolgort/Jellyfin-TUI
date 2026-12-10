@@ -473,6 +473,8 @@ pub struct NowPlaying {
     pub position: f64,
     pub duration: Option<f64>,
     pub paused: bool,
+    /// How the server streams it; `None` until the player says.
+    pub method: Option<crate::api::playback::PlayMethod>,
 }
 
 /// `1:02:03` or `2:03`.
@@ -1197,6 +1199,7 @@ impl App {
                 .run_time_ticks
                 .map(|t| t as f64 / TICKS_PER_SECOND as f64),
             paused: false,
+            method: None,
             item: item.clone(),
         });
         vec![Effect::Play {
@@ -1310,7 +1313,11 @@ impl App {
 
     fn on_playback(&mut self, event: PlaybackEvent) -> Vec<Effect> {
         match event {
-            PlaybackEvent::Starting { .. } => {}
+            PlaybackEvent::Starting { method, .. } => {
+                if let Some(np) = &mut self.now_playing {
+                    np.method = Some(method);
+                }
+            }
             PlaybackEvent::Started { duration } => {
                 if let Some(np) = &mut self.now_playing {
                     np.duration = duration.or(np.duration);
@@ -3194,6 +3201,29 @@ pub mod tests {
             app.preload_effects().is_empty(),
             "the player has nothing queued either"
         );
+    }
+
+    #[test]
+    fn remembers_how_each_item_streams() {
+        use crate::api::playback::PlayMethod;
+        let starting = |method| {
+            AppEvent::Playback(PlaybackEvent::Starting {
+                method,
+                media_source_id: "src".into(),
+            })
+        };
+        let method = |app: &App| app.now_playing.as_ref().unwrap().method;
+        let mut app = showing((0..2).map(track).collect());
+        app.handle_action(Action::Play);
+        assert_eq!(method(&app), None, "unknown until the player says");
+        app.handle_event(starting(PlayMethod::Transcode));
+        assert_eq!(method(&app), Some(PlayMethod::Transcode));
+
+        // gapless: the next track starts out unknown, then gets its own method
+        advanced(&mut app, "t0", "t1", true);
+        assert_eq!(method(&app), None);
+        app.handle_event(starting(PlayMethod::DirectPlay));
+        assert_eq!(method(&app), Some(PlayMethod::DirectPlay));
     }
 
     #[test]

@@ -10,6 +10,10 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Artist and album links: in the details pane and the player bar the artist
   name opens the artist and a track's title (or the album name) opens the album
   with the track selected. Keys: `a` (artist), `A` (album).
+- `max_bitrate` in the config (e.g. `max_bitrate = "8M"`, also `"1500k"`,
+  `"20 Mbps"` or bits/s): streams above it are transcoded by the server, for
+  slow connections. The player bar shows `transcoding` when the server
+  converts the stream.
 
 ## [0.7.0] - 2026-12-10
 

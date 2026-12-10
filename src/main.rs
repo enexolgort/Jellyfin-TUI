@@ -230,7 +230,8 @@ async fn play(paths: &Paths, config: &Config, item_id: &str) -> Result<()> {
     use player::{PlayRequest, PlaybackEvent, PlayerOptions};
     let (session, client) = session_client(paths, config)?;
     let item = client.playback_item(&session.user_id, item_id).await?;
-    let request = PlayRequest::from_item(&session.user_id, &item);
+    let request = PlayRequest::from_item(&session.user_id, &item)
+        .with_max_bitrate(config.max_streaming_bitrate());
     match request.resume_ticks {
         Some(t) => println!(
             "Playing {} from {}",

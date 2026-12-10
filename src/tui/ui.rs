@@ -690,9 +690,15 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
         None => format_time(np.position),
     };
     let icon = if np.paused { "‖" } else { "▶" };
+    // the server converts the stream (e.g. above `max_bitrate`): worth knowing, quietly
+    let note = if np.method == Some(crate::api::playback::PlayMethod::Transcode) {
+        "transcoding · "
+    } else {
+        ""
+    };
     let [title_area, time_area] = Layout::horizontal([
         Constraint::Min(0),
-        Constraint::Length(time.chars().count() as u16 + 1),
+        Constraint::Length((note.chars().count() + time.chars().count()) as u16 + 1),
     ])
     .areas(info);
     // music: the title opens the album, the artist opens the artist
@@ -739,7 +745,10 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), title_area);
     frame.render_widget(
-        Paragraph::new(time).style(Style::new().fg(Color::Gray)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(note, Style::new().fg(Color::DarkGray)),
+            Span::styled(time, Style::new().fg(Color::Gray)),
+        ])),
         time_area,
     );
 
@@ -1033,6 +1042,25 @@ mod tests {
         assert_eq!(format_runtime(26_400_000_000), "44m");
         assert_eq!(format_position(12_000_000_000), "20:00");
         assert_eq!(format_position(372_300_000_000), "10:20:30");
+    }
+
+    #[test]
+    fn player_bar_says_when_the_server_transcodes() {
+        use crate::api::playback::PlayMethod;
+        use crate::player::PlaybackEvent;
+        let starting = |method| {
+            crate::tui::app::AppEvent::Playback(PlaybackEvent::Starting {
+                method,
+                media_source_id: "src".into(),
+            })
+        };
+        let mut app = movies_app();
+        app.handle_action(Action::Play);
+        app.handle_event(starting(PlayMethod::DirectPlay));
+        assert!(!draw(&mut app, 110, 24).contains("transcoding"));
+        app.handle_event(starting(PlayMethod::Transcode));
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("transcoding · 0:00"), "{out}");
     }
 
     #[test]

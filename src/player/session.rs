@@ -71,6 +71,12 @@ impl PlayRequest {
         self
     }
 
+    /// Ask the server for at most this many bits/s (`Config::max_streaming_bitrate`).
+    pub fn with_max_bitrate(mut self, bits_per_second: u64) -> Self {
+        self.max_streaming_bitrate = bits_per_second;
+        self
+    }
+
     /// Title, media type and resume position taken from the item.
     pub fn from_item(user_id: &str, item: &BaseItem) -> Self {
         let resume = item
@@ -110,7 +116,8 @@ pub fn display_title(item: &BaseItem) -> String {
 /// Status updates for the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackEvent {
-    /// A source was chosen and mpv is being launched.
+    /// A source was chosen and mpv is being launched; also sent right after
+    /// [`PlaybackEvent::Advanced`] for the item that plays now.
     Starting {
         method: PlayMethod,
         media_source_id: String,
@@ -134,7 +141,7 @@ pub enum PlaybackEvent {
     Warning(String),
     /// mpv moved on to the preloaded item without stopping: `finished` is the
     /// item that ended (already reported Stopped), `next_item_id` plays now and
-    /// gets its own `Started`.
+    /// gets its own `Starting` and `Started`.
     Advanced {
         finished: PlaybackOutcome,
         next_item_id: String,
@@ -447,6 +454,7 @@ pub async fn run_playback(
 #[derive(Debug, Clone)]
 struct Entry {
     item_id: String,
+    media_source_id: String,
     method: PlayMethod,
     run_time_ticks: Option<i64>,
     /// mpv's `playlist_entry_id`, once known.
@@ -457,6 +465,7 @@ impl Entry {
     fn new(item_id: &str, stream: &SelectedStream) -> Self {
         Self {
             item_id: item_id.to_string(),
+            media_source_id: stream.media_source_id.clone(),
             method: stream.method,
             run_time_ticks: stream.run_time_ticks,
             entry_id: None,
@@ -677,6 +686,11 @@ impl Session<'_> {
             finished,
             next_item_id: self.current.item_id.clone(),
         });
+        // how the new item streams (it may transcode where the last did not)
+        let _ = self.events.send(PlaybackEvent::Starting {
+            method: self.current.method,
+            media_source_id: self.current.media_source_id.clone(),
+        });
     }
 
     fn warn(&self, message: String) {
@@ -847,6 +861,40 @@ mod tests {
         assert_eq!(r.subtitle_stream_index, Some(4));
     }
 
+    /// `max_bitrate` from the config reaches the server, which decides on
+    /// direct play vs transcoding from it.
+    #[tokio::test]
+    async fn configured_max_bitrate_reaches_playback_info() {
+        use crate::api::test_server::{Route, TestServer};
+        let config: crate::config::Config =
+            toml::from_str("device_id = \"d1\"\nmax_bitrate = \"8 Mbps\"").unwrap();
+        // no sources: playback stops after PlaybackInfo, before mpv
+        let server = TestServer::start(vec![Route::json(
+            "POST",
+            "/Items/item1/PlaybackInfo",
+            r#"{"MediaSources": [], "PlaySessionId": "ps1"}"#,
+        )])
+        .await;
+        let client = Client::new(&server.url(), "dev").unwrap().with_token("tok");
+        let request =
+            PlayRequest::new("u1", "item1").with_max_bitrate(config.max_streaming_bitrate());
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_controls, control_rx) = mpsc::unbounded_channel();
+        let result = run_playback(
+            &client,
+            &request,
+            &PlayerOptions::default(),
+            &events,
+            control_rx,
+        )
+        .await;
+        assert!(result.is_err(), "nothing to play");
+        let body = server.single_request().body_json();
+        assert_eq!(body["MaxStreamingBitrate"], 8_000_000);
+        assert_eq!(body["DeviceProfile"]["MaxStreamingBitrate"], 8_000_000);
+        assert_eq!(body["DeviceProfile"]["MaxStaticBitrate"], 8_000_000);
+    }
+
     /// A fake mpv over a Unix socket: answers every command, reports
     /// `file-loaded` a little after `loadfile`, and ends playback once it got
     /// `sub-add`. The external subtitle must only be sent after the load.
@@ -931,6 +979,7 @@ mod tests {
             state: PlayerState::default(),
             current: Entry {
                 item_id: "item1".into(),
+                media_source_id: "src1".into(),
                 method: PlayMethod::DirectPlay,
                 run_time_ticks: None,
                 entry_id: None,
@@ -1309,6 +1358,11 @@ mod tests {
             .filter(|e| matches!(e, PlaybackEvent::Started { .. }))
             .count();
         assert_eq!(started, 2, "one Started per item");
+        let starting = seen
+            .iter()
+            .filter(|e| matches!(e, PlaybackEvent::Starting { .. }))
+            .count();
+        assert_eq!(starting, 2, "one Starting per item (the method may differ)");
         assert!(!format!("{seen:?}").contains("tok3n"));
 
         assert_eq!(

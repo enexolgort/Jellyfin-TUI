@@ -27,9 +27,14 @@ Config lives in `~/.config/jellyfin-tui/config.toml`:
 ```toml
 mouse = true      # mouse support in the interface
 autoplay = true   # play the next track / episode when one ends
+max_bitrate = "8M"   # optional: lower it on slow connections (server transcodes)
 images = true     # posters, covers and photos in the terminal
 mpris = true      # show what plays in status bars, control it with media keys (Linux)
 ```
+
+`max_bitrate` caps the stream (e.g. `"8M"`, `"1500k"`, `"20 Mbps"`; default
+120 Mbit/s): anything above it is transcoded by the server, and the player bar
+then shows `transcoding`.
 
 ### Sorting and filters
 

@@ -10,6 +10,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod bitrate;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     /// Base URL of the Jellyfin server, e.g. `https://jellyfin.example.com`.
@@ -24,6 +26,10 @@ pub struct Config {
     /// When an item ends, play the next track / episode automatically.
     #[serde(default = "default_true")]
     pub autoplay: bool,
+    /// Highest bitrate to stream at, in bits/s (`"8M"` in the file); above it the
+    /// server transcodes. `None`: the default (120 Mbit/s).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bitrate")]
+    pub max_bitrate: Option<u64>,
     /// Show posters, covers and photos in the terminal.
     #[serde(default = "default_true")]
     pub images: bool,
@@ -44,6 +50,7 @@ impl Default for Config {
             device_id: uuid::Uuid::new_v4().simple().to_string(),
             mouse: true,
             autoplay: true,
+            max_bitrate: None,
             images: true,
             mpris: true,
         }

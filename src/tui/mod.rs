@@ -68,6 +68,7 @@ pub async fn run(
         &session.user_id,
         config.mpris,
         views_file,
+        config.max_streaming_bitrate(),
     )
     .await;
     drop(guard);
@@ -81,6 +82,7 @@ async fn event_loop(
     user_id: &str,
     mpris: bool,
     views_file: &Path,
+    max_bitrate: u64,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     #[cfg(target_os = "linux")]
@@ -94,7 +96,15 @@ async fn event_loop(
     let mut playback: Option<ActivePlayback> = None;
     let mut effects = app.start();
     effects.extend(app.image_effects());
-    run_effects(effects, &client, user_id, &tx, &mut playback, views_file);
+    run_effects(
+        effects,
+        &client,
+        user_id,
+        &tx,
+        &mut playback,
+        views_file,
+        max_bitrate,
+    );
     let mut redraw = true;
     loop {
         #[cfg(target_os = "linux")]
@@ -159,7 +169,15 @@ async fn event_loop(
         effects.extend(app.image_effects());
         // after Play (which starts the player) so the preload reaches the new one
         effects.extend(app.preload_effects());
-        run_effects(effects, &client, user_id, &tx, &mut playback, views_file);
+        run_effects(
+            effects,
+            &client,
+            user_id,
+            &tx,
+            &mut playback,
+            views_file,
+            max_bitrate,
+        );
     }
 }
 
@@ -214,7 +232,11 @@ fn run_effects(
     tx: &mpsc::UnboundedSender<AppEvent>,
     playback: &mut Option<ActivePlayback>,
     views_file: &Path,
+    max_bitrate: u64,
 ) {
+    // every request plays at the configured limit
+    let request =
+        |item: &BaseItem| PlayRequest::from_item(user_id, item).with_max_bitrate(max_bitrate);
     for effect in effects {
         match effect {
             Effect::FetchGenres { parent_id } => {
@@ -252,12 +274,10 @@ fn run_effects(
                 let mut handle = player::spawn_playback(
                     client.clone(),
                     match tracks {
-                        Some(t) => PlayRequest::from_item(user_id, &item).with_tracks(
-                            t.media_source_id,
-                            t.audio,
-                            t.subtitle,
-                        ),
-                        None => PlayRequest::from_item(user_id, &item),
+                        Some(t) => {
+                            request(&item).with_tracks(t.media_source_id, t.audio, t.subtitle)
+                        }
+                        None => request(&item),
                     },
                     options,
                 );
@@ -298,7 +318,7 @@ fn run_effects(
             }
             Effect::Preload { item } => {
                 if let Some(p) = playback.as_ref() {
-                    let request = item.map(|i| Box::new(PlayRequest::from_item(user_id, &i)));
+                    let request = item.map(|i| Box::new(request(&i)));
                     let _ = p.controls.send(PlayerControl::Preload(request));
                 }
             }
