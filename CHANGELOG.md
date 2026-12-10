@@ -6,6 +6,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Artist and album links: in the details pane and the player bar the artist
+  name opens the artist and a track's title (or the album name) opens the album
+  with the track selected. Keys: `a` (artist), `A` (album).
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
