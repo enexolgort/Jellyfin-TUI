@@ -52,6 +52,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] External subtitles: `/Videos/{id}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
 - [x] Music: artists → albums → tracks, play queue, in-terminal playback (no window)
 - [x] Shuffle / repeat
+- [x] Media keys and status bars via MPRIS (Linux)
 - [ ] Gapless music (one mpv playlist instead of one mpv per track)
 - [ ] Audio streaming via `/Audio/{id}/universal`
 
