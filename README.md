@@ -36,6 +36,24 @@ mpris = true      # show what plays in status bars, control it with media keys (
 120 Mbit/s): anything above it is transcoded by the server, and the player bar
 then shows `transcoding`.
 
+### Where the access token is stored
+
+`login` puts the access token in the OS keyring: the Secret Service on Linux
+(GNOME Keyring, KWallet, KeePassXC, …) or the login Keychain on macOS, under the
+service `jellyfin-tui`. The rest of the session (server, user) stays in
+`~/.local/share/jellyfin-tui/session.toml`, with `token_store = "keyring"`.
+
+When there is no keyring (SSH, headless, no Secret Service running) or it can't
+be unlocked, the token goes into `session.toml` instead (`token_store = "file"`,
+readable only by you), and `login` says so and why. `jellyfin-tui status` shows
+which one is used; `logout` removes the token from both.
+
+Set `JELLYFIN_TUI_NO_KEYRING=1` to always use the file (scripts, tests). To move
+a keyring login back to the file: `jellyfin-tui logout`, then
+`JELLYFIN_TUI_NO_KEYRING=1 jellyfin-tui login`; it stays in the file afterwards,
+with or without the variable. Sessions saved by older versions (token in the
+file) are moved into the keyring the next time one is available.
+
 ### Sorting and filters
 
 In a library or folder, `o` (or the [⇅ …] button on the list) chooses the sort

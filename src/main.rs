@@ -1,12 +1,16 @@
 mod api;
 mod config;
 mod player;
+mod secrets;
+mod session;
 mod tui;
 
 use anyhow::{Context, Result, bail};
 use api::Client;
 use clap::{Parser, Subcommand};
-use config::{Config, Paths, Session};
+use config::{Config, Paths};
+use secrets::SystemKeyring;
+use session::{Session, TokenLocation};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
@@ -56,19 +60,22 @@ async fn main() {
 async fn run(cli: Cli) -> Result<()> {
     let paths = Paths::from_xdg()?;
     let mut config = Config::load_or_create(&paths)?;
+    // Keyring calls may wait on an unlock prompt: they all happen here, in the
+    // CLI flow, before the TUI takes the terminal.
+    let store = SystemKeyring::from_env();
     match cli.command {
         Some(Command::Login {
             server,
             user,
             quick_connect,
-        }) => login(&paths, &mut config, server, user, quick_connect).await,
-        Some(Command::Logout) => logout(&paths, &config).await,
-        Some(Command::Status) => status(&paths, &config).await,
-        Some(Command::Libraries) => libraries(&paths, &config).await,
-        Some(Command::Play { item_id }) => play(&paths, &config, &item_id).await,
-        None => match Session::load(&paths)? {
-            Some(_) => {
-                let (session, client) = session_client(&paths, &config)?;
+        }) => login(&paths, &store, &mut config, server, user, quick_connect).await,
+        Some(Command::Logout) => logout(&paths, &store, &config).await,
+        Some(Command::Status) => status(&paths, &store, &config).await,
+        Some(Command::Libraries) => libraries(&paths, &store, &config).await,
+        Some(Command::Play { item_id }) => play(&paths, &store, &config, &item_id).await,
+        None => match Session::load(&paths, &store).await? {
+            Some(session) => {
+                let client = client_for(&session, &config)?;
                 tui::run(&config, &session, client, &paths.views_file).await
             }
             None => {
@@ -99,6 +106,7 @@ fn prompt(label: &str, default: Option<&str>) -> Result<String> {
 
 async fn login(
     paths: &Paths,
+    store: &SystemKeyring,
     config: &mut Config,
     server: Option<String>,
     user: Option<String>,
@@ -158,13 +166,20 @@ async fn login(
         client.authenticate_by_name(&username, &password).await?
     };
 
-    let session = Session {
+    let mut session = Session {
         server_url: client.base_url().to_string(),
         user_id: auth.user.id.clone(),
         user_name: auth.user.name.clone(),
         access_token: auth.access_token.clone(),
+        token_store: TokenLocation::Keyring,
     };
-    session.save(paths)?;
+    match session.save(paths, store).await? {
+        None => println!("Access token stored in the OS keyring."),
+        Some(reason) => println!(
+            "Access token stored in {} (OS keyring not used: {reason}).",
+            paths.session_file.display()
+        ),
+    }
     config.server_url = Some(session.server_url.clone());
     config.username = Some(auth.user.name.clone());
     config.save(paths)?;
@@ -172,33 +187,48 @@ async fn login(
     Ok(())
 }
 
+/// A client authorized with the session's token.
+fn client_for(session: &Session, config: &Config) -> Result<Client> {
+    Ok(Client::new(&session.server_url, &config.device_id)?.with_token(&session.access_token))
+}
+
 /// The saved session plus a client authorized with it.
-fn session_client(paths: &Paths, config: &Config) -> Result<(Session, Client)> {
-    let Some(session) = Session::load(paths)? else {
+async fn session_client(
+    paths: &Paths,
+    store: &SystemKeyring,
+    config: &Config,
+) -> Result<(Session, Client)> {
+    let Some(session) = Session::load(paths, store).await? else {
         bail!("not logged in; run `jellyfin-tui login`");
     };
-    let client =
-        Client::new(&session.server_url, &config.device_id)?.with_token(&session.access_token);
+    let client = client_for(&session, config)?;
     Ok((session, client))
 }
 
-async fn logout(paths: &Paths, config: &Config) -> Result<()> {
-    let Some(_) = Session::load(paths)? else {
-        println!("Not logged in.");
-        return Ok(());
-    };
-    let (_, client) = session_client(paths, config)?;
-    // Forget the token locally even if the server can't be reached.
-    if let Err(e) = client.logout().await {
-        eprintln!("warning: could not revoke the session on the server: {e:#}");
+async fn logout(paths: &Paths, store: &SystemKeyring, config: &Config) -> Result<()> {
+    match Session::load(paths, store).await {
+        Ok(None) => {
+            println!("Not logged in.");
+            return Ok(());
+        }
+        Ok(Some(session)) => {
+            // Forget the token locally even if the server can't be reached.
+            if let Err(e) = client_for(&session, config)?.logout().await {
+                eprintln!("warning: could not revoke the session on the server: {e:#}");
+            }
+        }
+        // No token to revoke with (e.g. the keyring entry is gone): still clean up.
+        Err(e) => eprintln!("warning: could not revoke the session on the server: {e:#}"),
     }
-    Session::delete(paths)?;
+    if let Some(warning) = Session::delete(paths, store).await? {
+        eprintln!("warning: {warning}");
+    }
     println!("Logged out.");
     Ok(())
 }
 
-async fn status(paths: &Paths, config: &Config) -> Result<()> {
-    let (session, client) = session_client(paths, config)?;
+async fn status(paths: &Paths, store: &SystemKeyring, config: &Config) -> Result<()> {
+    let (session, client) = session_client(paths, store, config).await?;
     let info = client.public_info().await?;
     println!(
         "Server:  {} ({})",
@@ -210,11 +240,15 @@ async fn status(paths: &Paths, config: &Config) -> Result<()> {
         info.version.as_deref().unwrap_or("?")
     );
     println!("User:    {}", session.user_name);
+    match session.token_store {
+        TokenLocation::Keyring => println!("Token:   keyring (OS keyring)"),
+        TokenLocation::File => println!("Token:   file ({})", paths.session_file.display()),
+    }
     Ok(())
 }
 
-async fn libraries(paths: &Paths, config: &Config) -> Result<()> {
-    let (session, client) = session_client(paths, config)?;
+async fn libraries(paths: &Paths, store: &SystemKeyring, config: &Config) -> Result<()> {
+    let (session, client) = session_client(paths, store, config).await?;
     let views = client.user_views(&session.user_id).await?;
     if views.total_record_count == 0 {
         println!("No libraries visible to {}.", session.user_name);
@@ -226,9 +260,9 @@ async fn libraries(paths: &Paths, config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn play(paths: &Paths, config: &Config, item_id: &str) -> Result<()> {
+async fn play(paths: &Paths, store: &SystemKeyring, config: &Config, item_id: &str) -> Result<()> {
     use player::{PlayRequest, PlaybackEvent, PlayerOptions};
-    let (session, client) = session_client(paths, config)?;
+    let (session, client) = session_client(paths, store, config).await?;
     let item = client.playback_item(&session.user_id, item_id).await?;
     let request = PlayRequest::from_item(&session.user_id, &item)
         .with_max_bitrate(config.max_streaming_bitrate());

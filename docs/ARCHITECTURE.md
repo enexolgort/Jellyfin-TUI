@@ -119,7 +119,17 @@ reply with JSON containing `Address` and `Name`.
 ## Security
 
 - Never log tokens or full stream URLs (they embed `api_key`).
-- Token file permissions 0600; prefer the OS keyring.
+- The access token lives in the OS keyring (Secret Service over D-Bus on Linux,
+  pure Rust via `secret-service` + zbus; Keychain on macOS), as service
+  `jellyfin-tui`, account `<user_id>@<server_url>`. `session.toml` (0600) keeps
+  the rest plus `token_store = "keyring" | "file"`.
+- Fallback to the 0600 file when the keyring fails (no D-Bus or Secret Service,
+  locked and the prompt dismissed, 60 s timeout) or `JELLYFIN_TUI_NO_KEYRING` is
+  set; `login` prints where the token went and why. Old files with the token in
+  them are moved into the keyring on load when it is available, else used as is.
+- Keyring calls may block on an unlock prompt: they only run in the CLI flow
+  (login, logout, status, and once before the TUI starts), never in the TUI loop.
+  Errors and `Debug` output never contain the token.
 - Allow HTTPS with custom CA; warn loudly on plain HTTP to non-local hosts.
 
 ## Testing
@@ -128,4 +138,8 @@ reply with JSON containing `Address` and `Name`.
 - Integration: `docker run jellyfin/jellyfin` with a tiny sample library, run in CI.
 - D-Bus: `JELLYFIN_TUI_DBUS_TEST=1 dbus-run-session -- cargo test -- --ignored mpris`
   drives the MPRIS server with `playerctl` on a private bus (never the desktop's).
+- Keyring: the session logic is tested against an in-memory `TokenStore`. The real
+  Secret Service backend runs only on a private bus with a throwaway daemon, with
+  `HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` in a temp dir:
+  `JELLYFIN_TUI_KEYRING_TEST=1 dbus-run-session -- sh -c 'echo -n test | gnome-keyring-daemon --unlock --components=secrets --daemonize; cargo test -- --ignored keyring'`
 - Manual: a checklist per release (login, browse, play, resume, mark played).
