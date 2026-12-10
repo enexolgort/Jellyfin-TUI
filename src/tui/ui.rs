@@ -1,9 +1,9 @@
 //! Rendering of the app state. The only side effect is recording clickable regions
 //! (and the list scroll offset) back into the app.
 
-use super::action::{Button, Focus, PlayerButton, ViewerButton};
+use super::action::{Button, Focus, LinkFrom, PlayerButton, ViewerButton};
 use super::app::{
-    App, Level, Repeat, StatusKind, display_title, format_time, is_container, is_photo,
+    App, Level, Repeat, StatusKind, display_title, format_time, is_audio, is_container, is_photo,
     resume_seconds, sort_label,
 };
 use super::images::{ImageEntry, ImageKey, ImageSize};
@@ -294,11 +294,34 @@ fn format_position(ticks: i64) -> String {
     }
 }
 
-fn details_lines(item: &BaseItem) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(
-        item.name.clone(),
-        Style::new().add_modifier(Modifier::BOLD),
-    )];
+/// A clickable part of a details line: line index, start column, width, target.
+type DetailsLink = (usize, u16, u16, Target);
+
+/// Links look like links.
+fn link(style: Style) -> Style {
+    style.add_modifier(Modifier::UNDERLINED)
+}
+
+fn text_width(text: &str) -> u16 {
+    Span::raw(text).width() as u16
+}
+
+fn details_lines(item: &BaseItem) -> (Vec<Line<'static>>, Vec<DetailsLink>) {
+    let mut links = Vec::new();
+    // a track's title opens its album
+    let title_style = Style::new().add_modifier(Modifier::BOLD);
+    let title_style = if is_audio(item) && item.album_link().is_some() {
+        links.push((
+            0,
+            0,
+            text_width(&item.name),
+            Target::AlbumLink(LinkFrom::Selected),
+        ));
+        link(title_style)
+    } else {
+        title_style
+    };
+    let mut lines = vec![Line::styled(item.name.clone(), title_style)];
     if let Some(series) = &item.series_name {
         let mut sub = series.clone();
         if let (Some(s), Some(e)) = (item.parent_index_number, item.index_number) {
@@ -306,23 +329,52 @@ fn details_lines(item: &BaseItem) -> Vec<Line<'static>> {
         }
         lines.push(Line::styled(sub, Style::new().fg(Color::Cyan)));
     }
-    // music: artist · album (track n)
-    let music: Vec<String> = [
-        item.album_artist.clone(),
-        item.album.clone().filter(|a| *a != item.name),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    .collect();
-    if !music.is_empty() {
-        let mut sub = music.join(" · ");
+    // music: artist · album (track n), the artist and the album are links
+    let artist = item.album_artist.clone().filter(|a| !a.is_empty());
+    let album = item
+        .album
+        .clone()
+        .filter(|a| !a.is_empty() && *a != item.name);
+    if artist.is_some() || album.is_some() {
+        let index = lines.len();
+        let cyan = Style::new().fg(Color::Cyan);
+        let mut spans = Vec::new();
+        let mut x = 0;
+        if let Some(artist) = artist {
+            let width = text_width(&artist);
+            let style = if item.artist_link().is_some() {
+                links.push((index, x, width, Target::ArtistLink(LinkFrom::Selected)));
+                link(cyan)
+            } else {
+                cyan
+            };
+            spans.push(Span::styled(artist, style));
+            x += width;
+        }
+        if let Some(album) = album {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", cyan));
+                x += 3;
+            }
+            let style = if item.album_link().is_some() {
+                links.push((
+                    index,
+                    x,
+                    text_width(&album),
+                    Target::AlbumLink(LinkFrom::Selected),
+                ));
+                link(cyan)
+            } else {
+                cyan
+            };
+            spans.push(Span::styled(album, style));
+        }
         if item.item_type.as_deref() == Some("Audio")
             && let Some(n) = item.index_number
         {
-            sub.push_str(&format!(" (track {n})"));
+            spans.push(Span::styled(format!(" (track {n})"), cyan));
         }
-        lines.push(Line::styled(sub, Style::new().fg(Color::Cyan)));
+        lines.push(Line::from(spans));
     }
 
     let mut meta = Vec::new();
@@ -379,7 +431,7 @@ fn details_lines(item: &BaseItem) -> Vec<Line<'static>> {
         lines.push(Line::raw(""));
         lines.extend(overview.lines().map(|l| Line::raw(l.to_string())));
     }
-    lines
+    (lines, links)
 }
 
 /// Rows the lines occupy when wrapped to `width` (approximation for scroll clamping).
@@ -432,9 +484,24 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         inner
     };
-    let lines = details_lines(&item);
+    let (lines, links) = details_lines(&item);
     let max_scroll = wrapped_height(&lines, inner.width).saturating_sub(inner.height as usize);
     app.details_scroll = app.details_scroll.min(max_scroll as u16);
+    // Links are clickable where their row is known exactly: every line above them
+    // fits on one row (wrapping is only estimated). The a / A keys always work.
+    let first_row = -(app.details_scroll as isize);
+    for (row, (index, line)) in (first_row..).zip(lines.iter().enumerate()) {
+        let rows = line.width().max(1).div_ceil(inner.width.max(1) as usize) as isize;
+        if rows > 1 {
+            break;
+        }
+        for &(_, x, width, target) in links.iter().filter(|l| l.0 == index) {
+            if (0..inner.height as isize).contains(&row) && x + width <= inner.width {
+                let rect = Rect::new(inner.x + x, inner.y + row as u16, width, 1);
+                app.hits.push(rect, target);
+            }
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -628,11 +695,49 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(time.chars().count() as u16 + 1),
     ])
     .areas(info);
-    frame.render_widget(
-        Paragraph::new(format!("{icon} {}", np.title))
-            .style(Style::new().fg(Color::White).add_modifier(Modifier::BOLD)),
-        title_area,
-    );
+    // music: the title opens the album, the artist opens the artist
+    let bold = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
+    let item = &np.item;
+    let mut spans = vec![Span::styled(format!("{icon} "), bold)];
+    let mut parts: Vec<(String, Style, Option<Target>)> = Vec::new();
+    if is_audio(item) {
+        let album = item
+            .album_link()
+            .map(|_| Target::AlbumLink(LinkFrom::Playing));
+        parts.push((
+            item.name.clone(),
+            if album.is_some() { link(bold) } else { bold },
+            album,
+        ));
+        if let Some(name) = item.album_artist.clone().filter(|a| !a.is_empty()) {
+            parts.push((" — ".into(), bold, None));
+            let artist = item
+                .artist_link()
+                .map(|_| Target::ArtistLink(LinkFrom::Playing));
+            parts.push((
+                name,
+                if artist.is_some() { link(bold) } else { bold },
+                artist,
+            ));
+        }
+    } else {
+        parts.push((np.title.clone(), bold, None));
+    }
+    let right = title_area.x + title_area.width;
+    let mut x = title_area.x + text_width(&format!("{icon} "));
+    for (text, style, target) in parts {
+        let width = text_width(&text);
+        if let Some(target) = target {
+            let visible = width.min(right.saturating_sub(x));
+            if visible > 0 {
+                app.hits
+                    .push(Rect::new(x, title_area.y, visible, 1), target);
+            }
+        }
+        x = x.saturating_add(width);
+        spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), title_area);
     frame.render_widget(
         Paragraph::new(time).style(Style::new().fg(Color::Gray)),
         time_area,
@@ -1169,5 +1274,90 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("[⚲ Unplayed (F)]"), "{out}");
+    }
+
+    #[test]
+    fn artist_and_album_are_clickable_in_details_and_player() {
+        use crate::api::models::NameIdPair;
+        use crate::tui::hit::{ClickTracker, DOUBLE_CLICK};
+        use crate::tui::input::mouse_to_action;
+        let song = BaseItem {
+            id: "t1".into(),
+            name: "Song".into(),
+            item_type: Some("Audio".into()),
+            media_type: Some("Audio".into()),
+            album: Some("Blue Album".into()),
+            album_id: Some("al1".into()),
+            album_artist: Some("Band".into()),
+            album_artists: vec![NameIdPair {
+                name: "Band".into(),
+                id: "ar1".into(),
+            }],
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let mut app = crate::tui::app::tests::showing(vec![song]);
+        app.handle_action(Action::Play);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Band · Blue Album (track 1)"), "{out}");
+        assert!(out.contains("▶ Song — Band"), "{out}");
+
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        let mut click_on = |target: Target| {
+            let rect = app
+                .hits
+                .rect_of(target)
+                .unwrap_or_else(|| panic!("{target:?}\n{out}"));
+            let event = ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: rect.x,
+                row: rect.y,
+                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+            };
+            mouse_to_action(event, &app.hits, &mut clicks, std::time::Instant::now())
+        };
+        for (target, action) in [
+            (
+                Target::AlbumLink(LinkFrom::Selected),
+                Action::GoToAlbum(Some(LinkFrom::Selected)),
+            ),
+            (
+                Target::ArtistLink(LinkFrom::Selected),
+                Action::GoToArtist(Some(LinkFrom::Selected)),
+            ),
+            (
+                Target::AlbumLink(LinkFrom::Playing),
+                Action::GoToAlbum(Some(LinkFrom::Playing)),
+            ),
+            (
+                Target::ArtistLink(LinkFrom::Playing),
+                Action::GoToArtist(Some(LinkFrom::Playing)),
+            ),
+        ] {
+            assert_eq!(click_on(target), Some(action), "{target:?}");
+        }
+        // the artist link covers exactly "Band" on the details line
+        let artist = app
+            .hits
+            .rect_of(Target::ArtistLink(LinkFrom::Selected))
+            .unwrap();
+        assert_eq!(artist.width, 4);
+        let album = app
+            .hits
+            .rect_of(Target::AlbumLink(LinkFrom::Selected))
+            .unwrap();
+        assert_eq!(album.width, "Blue Album".len() as u16);
+
+        // a movie has no links
+        let mut movies = movies_app();
+        draw(&mut movies, 110, 30);
+        assert!(
+            movies
+                .hits
+                .rect_of(Target::ArtistLink(LinkFrom::Selected))
+                .is_none()
+        );
     }
 }

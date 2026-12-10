@@ -81,6 +81,10 @@ pub struct BaseItem {
     pub album_artist: Option<String>,
     /// Track artists (music).
     pub artists: Vec<String>,
+    /// Album artists with their ids (music), to open an artist.
+    pub album_artists: Vec<NameIdPair>,
+    /// Track artists with their ids (music).
+    pub artist_items: Vec<NameIdPair>,
     /// Image type (`Primary`, `Backdrop`…) → cache tag. Needs `enableImageTypes`.
     pub image_tags: Option<std::collections::HashMap<String, String>>,
     /// Music: the album a track belongs to, and whether that album has a cover.
@@ -101,6 +105,23 @@ impl BaseItem {
 
     /// The item whose primary image represents this one: itself, else its album
     /// (tracks rarely have their own cover), else its series (episodes, seasons).
+    /// The artist to open from this item: the album artist, else a track artist.
+    pub fn artist_link(&self) -> Option<&NameIdPair> {
+        self.album_artists
+            .iter()
+            .chain(&self.artist_items)
+            .find(|a| !a.id.is_empty() && !a.name.is_empty())
+    }
+
+    /// The album this item belongs to (id, name); `None` for an album itself.
+    pub fn album_link(&self) -> Option<(&str, &str)> {
+        if self.item_type.as_deref() == Some("MusicAlbum") {
+            return None;
+        }
+        let id = self.album_id.as_deref().filter(|id| !id.is_empty())?;
+        Some((id, self.album.as_deref().unwrap_or("Album")))
+    }
+
     pub fn image_item_id(&self) -> Option<&str> {
         if self.has_primary_image() {
             Some(&self.id)
@@ -115,6 +136,14 @@ impl BaseItem {
 }
 
 /// Per-user state of an item.
+/// A named reference to another item (`{"Name": …, "Id": …}`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NameIdPair {
+    pub name: String,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[allow(dead_code)]
@@ -184,5 +213,32 @@ mod tests {
         assert_eq!(item.image_item_id(), Some("al1"));
         item.image_tags = Some([("Primary".to_string(), "p".to_string())].into());
         assert_eq!(item.image_item_id(), Some("t1"));
+    }
+
+    #[test]
+    fn artist_and_album_links() {
+        let track: BaseItem = serde_json::from_str(
+            r#"{"Id":"t1","Name":"Song","Type":"Audio","AlbumId":"al1","Album":"Blue",
+                "AlbumArtist":"Band","AlbumArtists":[{"Name":"Band","Id":"ar1"}],
+                "ArtistItems":[{"Name":"Singer","Id":"ar2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            track.artist_link().map(|a| a.id.as_str()),
+            Some("ar1"),
+            "album artist first"
+        );
+        assert_eq!(track.album_link(), Some(("al1", "Blue")));
+        let only_track_artist = BaseItem {
+            album_artists: Vec::new(),
+            ..track.clone()
+        };
+        assert_eq!(only_track_artist.artist_link().unwrap().name, "Singer");
+        let album = BaseItem {
+            item_type: Some("MusicAlbum".into()),
+            ..track
+        };
+        assert_eq!(album.album_link(), None, "an album does not link to itself");
+        assert_eq!(BaseItem::default().artist_link(), None);
     }
 }
