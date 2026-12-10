@@ -5,6 +5,7 @@ use super::action::{Action, Button, Focus, LinkFrom, Pane};
 use super::hit::HitMap;
 use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
+use super::keymap::{Command, KeyMap};
 use super::media::{MediaState, MediaTrack, Remote};
 use super::menu::{Mark, Menu, MenuOutcome, MenuRow};
 use super::tracks::{PickerOutcome, TrackPicker};
@@ -549,6 +550,8 @@ pub struct App {
     pub stack: Vec<Level>,
     pub focus: Focus,
     pub show_help: bool,
+    /// First help row shown (clamped by the renderer on short screens).
+    pub help_scroll: u16,
     pub status: Option<Status>,
     pub should_quit: bool,
     /// Vertical scroll of the details text.
@@ -591,6 +594,8 @@ pub struct App {
     pub hits: HitMap<Target>,
     /// Visible list rows in the last render (for PageUp/PageDown).
     pub list_height: usize,
+    /// The configured keys (shown on buttons and in messages).
+    pub keys: KeyMap,
     next_id: u64,
 }
 
@@ -602,6 +607,7 @@ impl App {
             stack: Vec::new(),
             focus: Focus::List,
             show_help: false,
+            help_scroll: 0,
             status: None,
             should_quit: false,
             details_scroll: 0,
@@ -629,6 +635,7 @@ impl App {
             tracks_request: None,
             hits: HitMap::default(),
             list_height: 10,
+            keys: KeyMap::default(),
             next_id: 0,
         }
     }
@@ -877,10 +884,15 @@ impl App {
                     Err(e) => {
                         level.error = Some(e.clone());
                         let msg = if e.contains("not authorized") {
-                            "Session expired or invalid: quit (q) and run `jellyfin-tui login`"
-                                .to_string()
+                            format!(
+                                "Session expired or invalid: quit ({}) and run `jellyfin-tui login`",
+                                self.keys.label(Command::Quit)
+                            )
                         } else {
-                            format!("Error: {e} (press r to retry)")
+                            format!(
+                                "Error: {e} (press {} to retry)",
+                                self.keys.label(Command::Refresh)
+                            )
                         };
                         self.error(msg);
                         return Vec::new();
@@ -899,9 +911,18 @@ impl App {
     /// The single place where every action is handled.
     pub fn handle_action(&mut self, action: Action) -> Vec<Effect> {
         if self.show_help {
+            let scroll = &mut self.help_scroll;
             match action {
                 Action::Help | Action::Back => self.show_help = false,
                 Action::Quit => self.should_quit = true,
+                Action::Up => *scroll = scroll.saturating_sub(1),
+                Action::Down => *scroll = scroll.saturating_add(1),
+                Action::ScrollUp(_) => *scroll = scroll.saturating_sub(WHEEL_STEP as u16),
+                Action::ScrollDown(_) => *scroll = scroll.saturating_add(WHEEL_STEP as u16),
+                Action::PageUp => *scroll = scroll.saturating_sub(10),
+                Action::PageDown => *scroll = scroll.saturating_add(10),
+                Action::Home => *scroll = 0,
+                Action::End => *scroll = u16::MAX,
                 _ => {}
             }
             return Vec::new();
@@ -916,6 +937,7 @@ impl App {
             }
             Action::Help => {
                 self.show_help = true;
+                self.help_scroll = 0;
                 Vec::new()
             }
             Action::Back => self.back(),
@@ -1966,6 +1988,7 @@ impl App {
             }
             Action::Help => {
                 self.show_help = true;
+                self.help_scroll = 0;
                 Vec::new()
             }
             Action::PressViewer(b) => self.viewer_action(b.action()),
@@ -2053,7 +2076,8 @@ impl App {
             // a page may have arrived while this level was in the background
             self.maybe_load_more()
         } else {
-            self.info("At the top level (press q to quit)");
+            let quit = self.keys.label(Command::Quit);
+            self.info(format!("At the top level (press {quit} to quit)"));
             Vec::new()
         }
     }

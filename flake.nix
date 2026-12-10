@@ -38,6 +38,9 @@
               ./Cargo.lock
               ./src
               ./tests
+              # read by tests that keep the keybinding docs in sync with the code
+              ./README.md
+              ./docs/KEYBINDINGS.md
             ];
           };
 

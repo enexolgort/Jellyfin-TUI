@@ -19,6 +19,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   headless) it falls back to `session.toml` as before, and `login` says where
   the token went and why. `status` shows where it is stored.
 - `JELLYFIN_TUI_NO_KEYRING=1` keeps the token in the file.
+- Configurable keybindings: a `[keys]` table in `config.toml` maps action names
+  (`play`, `next`, `quit`, …) to one key or a list of keys, e.g. `quit = "ctrl+q"`.
+  Buttons, the player bar, the list header, the status bar and the help show the
+  configured keys. Conflicting keys, unknown actions and unreadable keys are
+  reported at startup. Ctrl+C always quits. See `docs/KEYBINDINGS.md`.
 
 ### Security
 - The token is no longer written to disk when a keyring is available. Sessions

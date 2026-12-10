@@ -37,6 +37,33 @@ pub struct Config {
     /// Tell the desktop what plays (MPRIS on Linux): status bars, media keys, playerctl.
     #[serde(default = "default_true")]
     pub mpris: bool,
+    /// Custom keybindings (`[keys]`): action name → key(s); unlisted actions keep
+    /// their defaults. Checked when the TUI starts (`tui::keymap`).
+    #[serde(default, skip_serializing_if = "KeyBindings::is_empty")]
+    pub keys: KeyBindings,
+}
+
+/// The `[keys]` table: action name (`play`, `next`, …) → one key or a list of keys.
+pub type KeyBindings = std::collections::BTreeMap<String, KeyList>;
+
+/// `play = "p"` or `next = ["n", "Right"]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "a key such as \"p\" or a list of keys such as [\"n\", \"Right\"]"
+)]
+pub enum KeyList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl KeyList {
+    pub fn keys(&self) -> Vec<&str> {
+        match self {
+            KeyList::One(key) => vec![key.as_str()],
+            KeyList::Many(keys) => keys.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -54,6 +81,7 @@ impl Default for Config {
             max_bitrate: None,
             images: true,
             mpris: true,
+            keys: KeyBindings::new(),
         }
     }
 }
@@ -186,6 +214,29 @@ mod tests {
         assert_eq!(first.device_id, second.device_id);
         assert_eq!(first.device_id.len(), 32);
         assert!(second.mouse);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keys_table_is_read_and_kept_on_save() {
+        let dir = temp_dir("keys");
+        let paths = Paths::in_dir(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &paths.config_file,
+            "device_id = \"d\"\n[keys]\nplay = \"Enter\"\nnext = [\"N\", \"Right\"]\n",
+        )
+        .unwrap();
+        let mut config = Config::load_or_create(&paths).unwrap();
+        assert_eq!(config.keys["play"], KeyList::One("Enter".into()));
+        assert_eq!(config.keys["next"].keys(), ["N", "Right"]);
+        // saving (e.g. after login) keeps the bindings
+        config.username = Some("alice".into());
+        config.save(&paths).unwrap();
+        assert_eq!(Config::load_or_create(&paths).unwrap(), config);
+        // no [keys]: no table written
+        let plain = Config::default();
+        assert!(!toml::to_string_pretty(&plain).unwrap().contains("[keys]"));
         fs::remove_dir_all(dir).unwrap();
     }
 

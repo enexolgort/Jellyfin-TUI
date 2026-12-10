@@ -54,6 +54,23 @@ a keyring login back to the file: `jellyfin-tui logout`, then
 with or without the variable. Sessions saved by older versions (token in the
 file) are moved into the keyring the next time one is available.
 
+### Keybindings
+
+`?` shows every key. To change them, add a `[keys]` table to the config file,
+mapping action names to one key or a list of keys:
+
+```toml
+[keys]
+play = "ctrl+p"            # replaces the default(s) for that action
+next = ["N", "ctrl+Right"]
+quit = "ctrl+q"
+```
+
+Unlisted actions keep their defaults, and buttons show the first key you give.
+A key bound to two actions, an unknown action or an unreadable key is reported
+at startup and the program exits. Ctrl+C always quits. All action names, their
+defaults and the key syntax: [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md).
+
 ### Sorting and filters
 
 In a library or folder, `o` (or the [⇅ …] button on the list) chooses the sort

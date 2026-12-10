@@ -7,7 +7,8 @@ use super::app::{
     resume_seconds, sort_label,
 };
 use super::images::{ImageEntry, ImageKey, ImageSize};
-use super::input::{BINDINGS, Target};
+use super::input::{Target, help_lines, viewer_close_key};
+use super::keymap::{Command, KeyMap};
 use crate::api::models::{BaseItem, TICKS_PER_SECOND};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -34,10 +35,33 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
         .title(Span::styled(format!(" {marker}{title} "), style))
 }
 
+/// Rows needed to show `labels` (two columns apart) without cutting one off,
+/// wrapping as [`render_actions`] and [`render_player`] do.
+fn button_rows(labels: &[String], width: u16) -> u16 {
+    let (mut rows, mut x) = (1u16, 0u16);
+    for label in labels {
+        let w = Span::raw(label.as_str()).width() as u16;
+        if x > 0 && x + w > width {
+            rows += 1;
+            x = 0;
+        }
+        x = x.saturating_add(w + 2);
+    }
+    rows
+}
+
 /// Draw the whole screen and record clickable regions in `app.hits`.
 pub fn render(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
-    let player_height = if app.now_playing.is_some() { 6 } else { 0 };
+    // Button rows grow (from two) when long custom keys make the labels wrap more.
+    let player_height = match &app.now_playing {
+        Some(np) => {
+            let labels =
+                PlayerButton::ALL.map(|b| player_label(b, np.paused, app.repeat, &app.keys));
+            4 + button_rows(&labels, frame.area().width.saturating_sub(2)).max(2)
+        }
+        None => 0,
+    };
     let [header, body, player, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -47,8 +71,15 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     .areas(frame.area());
     let [list, right] =
         Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
+    let item = app.selected_item();
+    let labels: Vec<String> = app
+        .visible_buttons()
+        .into_iter()
+        .map(|b| button_label(b, item, &app.keys))
+        .collect();
+    let actions_height = 2 + button_rows(&labels, right.width.saturating_sub(2)).max(2);
     let [details, actions] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).areas(right);
+        Layout::vertical([Constraint::Min(3), Constraint::Length(actions_height)]).areas(right);
 
     render_header(frame, app, header);
     render_list(frame, app, list);
@@ -72,10 +103,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-const SEARCH_BUTTON: &str = "[/ Search] ";
+/// The header's search button, e.g. `[/ Search] `.
+fn search_button(keys: &KeyMap) -> String {
+    format!("[{} Search] ", keys.label(Command::Search))
+}
 
 fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
-    let button_width = Span::raw(SEARCH_BUTTON).width() as u16;
+    let search = search_button(&app.keys);
+    let button_width = Span::raw(search.as_str()).width() as u16;
     let [area, button] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(button_width)]).areas(area);
     let style = if app.search.is_some() {
@@ -86,7 +121,7 @@ fn render_header(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Style::new().fg(ACCENT)
     };
-    frame.render_widget(Paragraph::new(Span::styled(SEARCH_BUTTON, style)), button);
+    frame.render_widget(Paragraph::new(Span::styled(search, style)), button);
     app.hits.push(button, Target::SearchButton);
     let line = Line::from(vec![
         Span::styled(
@@ -162,7 +197,7 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     if level.items.is_empty() {
-        let (text, style) = empty_message(level);
+        let (text, style) = empty_message(level, &app.keys);
         frame.render_widget(
             Paragraph::new(text).style(style).wrap(Wrap { trim: true }),
             inner,
@@ -204,12 +239,16 @@ fn render_list_buttons(
     title_width: u16,
     view: &crate::api::items::ListView,
 ) {
-    let sort_full = format!("[⇅ {} (o)]", sort_label(view));
+    let (sort_key, filter_key) = (
+        app.keys.label(Command::Sort),
+        app.keys.label(Command::Filter),
+    );
+    let sort_full = format!("[⇅ {} ({sort_key})]", sort_label(view));
     let filter_full = match view.filter_summary() {
-        Some(summary) => format!("[⚲ {summary} (F)]"),
-        None => "[⚲ Filter (F)]".to_string(),
+        Some(summary) => format!("[⚲ {summary} ({filter_key})]"),
+        None => format!("[⚲ Filter ({filter_key})]"),
     };
-    let (sort_short, filter_short) = ("[⇅ o]".to_string(), "[⚲ F]".to_string());
+    let (sort_short, filter_short) = (format!("[⇅ {sort_key}]"), format!("[⚲ {filter_key}]"));
     let room = area.width.saturating_sub(title_width + 2);
     let width = |a: &str, b: &str| Span::raw(a).width() as u16 + 1 + Span::raw(b).width() as u16;
     let Some((sort, filter)) = [
@@ -219,7 +258,7 @@ fn render_list_buttons(
     ]
     .into_iter()
     .find(|(a, b)| width(a, b) <= room) else {
-        return; // too narrow: the o / F keys still work
+        return; // too narrow: the sort / filter keys still work
     };
     let filter_width = Span::raw(filter.as_str()).width() as u16;
     let sort_width = Span::raw(sort.as_str()).width() as u16;
@@ -252,7 +291,7 @@ fn render_list_buttons(
     }
 }
 
-fn empty_message(level: &Level) -> (String, Style) {
+fn empty_message(level: &Level, keys: &KeyMap) -> (String, Style) {
     let filters = match &level.source {
         crate::tui::app::Source::Children { view, .. } => view.filter_summary(),
         _ => None,
@@ -261,12 +300,18 @@ fn empty_message(level: &Level) -> (String, Style) {
         ("Loading…".into(), Style::new().fg(Color::DarkGray))
     } else if let Some(e) = &level.error {
         (
-            format!("Could not load: {e}\n\nPress r to retry."),
+            format!(
+                "Could not load: {e}\n\nPress {} to retry.",
+                keys.label(Command::Refresh)
+            ),
             Style::new().fg(Color::Red),
         )
     } else if let Some(filters) = filters {
         (
-            format!("Nothing matches the filters ({filters}).\n\nPress F to change them."),
+            format!(
+                "Nothing matches the filters ({filters}).\n\nPress {} to change them.",
+                keys.label(Command::Filter)
+            ),
             Style::new().fg(Color::DarkGray),
         )
     } else {
@@ -510,19 +555,21 @@ fn render_details(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// The label of an action-bar button for the current item; always shows the shortcut.
-pub fn button_label(button: Button, item: Option<&BaseItem>) -> &'static str {
+/// The label of an action-bar button for the current item; always shows the
+/// (configured) shortcut.
+pub fn button_label(button: Button, item: Option<&BaseItem>, keys: &KeyMap) -> String {
     let data = item.and_then(|i| i.user_data.as_ref());
-    match button {
-        Button::Play if item.and_then(resume_seconds).is_some() => "[▶ Resume (p)]",
-        Button::Play => "[▶ Play (p)]",
-        Button::FromStart => "[⟲ From start (P)]",
-        Button::Tracks => "[⚙ Tracks (t)]",
-        Button::MarkPlayed if data.is_some_and(|d| d.played) => "[✓ Mark unplayed (w)]",
-        Button::MarkPlayed => "[✓ Mark played (w)]",
-        Button::Favorite if data.is_some_and(|d| d.is_favorite) => "[★ Unfavorite (f)]",
-        Button::Favorite => "[★ Favorite (f)]",
-    }
+    let text = match button {
+        Button::Play if item.and_then(resume_seconds).is_some() => "▶ Resume",
+        Button::Play => "▶ Play",
+        Button::FromStart => "⟲ From start",
+        Button::Tracks => "⚙ Tracks",
+        Button::MarkPlayed if data.is_some_and(|d| d.played) => "✓ Mark unplayed",
+        Button::MarkPlayed => "✓ Mark played",
+        Button::Favorite if data.is_some_and(|d| d.is_favorite) => "★ Unfavorite",
+        Button::Favorite => "★ Favorite",
+    };
+    format!("[{text} ({})]", keys.label(button.command()))
 }
 
 fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -534,8 +581,8 @@ fn render_actions(frame: &mut Frame, app: &mut App, area: Rect) {
     let (mut x, mut y) = (inner.x, inner.y);
     let right = inner.x + inner.width;
     for button in app.visible_buttons() {
-        let label = button_label(button, item.as_ref());
-        let full = Span::raw(label).width() as u16;
+        let label = button_label(button, item.as_ref(), &app.keys);
+        let full = Span::raw(label.as_str()).width() as u16;
         // wrap to the next line rather than cut a button off
         if x > inner.x && x + full > right && y + 1 < inner.y + inner.height {
             x = inner.x;
@@ -585,11 +632,12 @@ fn render_image(frame: &mut Frame, app: &mut App, keys: &[ImageKey], area: Rect)
     );
 }
 
-fn viewer_label(button: ViewerButton) -> &'static str {
+/// ← / → are fixed in the viewer; Close shows the configured back (or quit) key.
+fn viewer_label(button: ViewerButton, keys: &KeyMap) -> String {
     match button {
-        ViewerButton::Previous => "[◁ Previous (←)]",
-        ViewerButton::Close => "[✕ Close (Esc)]",
-        ViewerButton::Next => "[Next (→) ▷]",
+        ViewerButton::Previous => "[◁ Previous (←)]".into(),
+        ViewerButton::Close => format!("[✕ Close ({})]", viewer_close_key(keys)),
+        ViewerButton::Next => "[Next (→) ▷]".into(),
     }
 }
 
@@ -618,15 +666,15 @@ fn render_viewer(frame: &mut Frame, app: &mut App) {
     });
     render_image(frame, app, &keys, image);
 
-    let labels = ViewerButton::ALL.map(viewer_label);
+    let labels = ViewerButton::ALL.map(|b| viewer_label(b, &app.keys));
     let total: u16 = labels
         .iter()
-        .map(|l| Span::raw(*l).width() as u16 + 2)
+        .map(|l| Span::raw(l.as_str()).width() as u16 + 2)
         .sum();
     let mut x = buttons.x + buttons.width.saturating_sub(total) / 2;
     for (button, label) in ViewerButton::ALL.into_iter().zip(labels) {
-        let width =
-            (Span::raw(label).width() as u16).min((buttons.x + buttons.width).saturating_sub(x));
+        let width = (Span::raw(label.as_str()).width() as u16)
+            .min((buttons.x + buttons.width).saturating_sub(x));
         if width == 0 {
             break;
         }
@@ -640,22 +688,23 @@ fn render_viewer(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn player_label(button: PlayerButton, paused: bool, repeat: Repeat) -> &'static str {
-    match button {
-        PlayerButton::Shuffle => "⇄ Shuffle (S)",
+fn player_label(button: PlayerButton, paused: bool, repeat: Repeat, keys: &KeyMap) -> String {
+    let text = match button {
+        PlayerButton::Shuffle => "⇄ Shuffle",
         PlayerButton::Repeat => match repeat {
-            Repeat::Off => "↻ Repeat: off (R)",
-            Repeat::All => "↻ Repeat: all (R)",
-            Repeat::One => "↻ Repeat: one (R)",
+            Repeat::Off => "↻ Repeat: off",
+            Repeat::All => "↻ Repeat: all",
+            Repeat::One => "↻ Repeat: one",
         },
-        PlayerButton::Previous => "◁ Prev (b)",
-        PlayerButton::SeekBack => "« 10s ([)",
-        PlayerButton::PlayPause if paused => "▶ Resume (x)",
-        PlayerButton::PlayPause => "‖ Pause (x)",
-        PlayerButton::SeekForward => "10s » (])",
-        PlayerButton::Stop => "■ Stop (s)",
-        PlayerButton::Next => "▷ Next (n)",
-    }
+        PlayerButton::Previous => "◁ Prev",
+        PlayerButton::SeekBack => "« 10s",
+        PlayerButton::PlayPause if paused => "▶ Resume",
+        PlayerButton::PlayPause => "‖ Pause",
+        PlayerButton::SeekForward => "10s »",
+        PlayerButton::Stop => "■ Stop",
+        PlayerButton::Next => "▷ Next",
+    };
+    format!("{text} ({})", keys.label(button.command()))
 }
 
 /// The player bar: title and time, a clickable progress bar, and the controls.
@@ -772,8 +821,8 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
     let (mut x, mut y) = (buttons.x, buttons.y);
     let right = buttons.x + buttons.width;
     for button in PlayerButton::ALL {
-        let label = player_label(button, np.paused, app.repeat);
-        let full = Span::raw(label).width() as u16;
+        let label = player_label(button, np.paused, app.repeat, &app.keys);
+        let full = Span::raw(label.as_str()).width() as u16;
         if x > buttons.x && x + full > right && y + 1 < buttons.y + buttons.height {
             x = buttons.x;
             y += 1;
@@ -811,10 +860,14 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         let total = level.total.map_or(String::from("?"), |t| t.to_string());
         right.push_str(&format!("{}/{total}  ", level.selected + 1));
     }
-    right.push_str("? help  q quit ");
+    right.push_str(&format!(
+        "{} help  {} quit ",
+        app.keys.label(Command::Help),
+        app.keys.label(Command::Quit)
+    ));
+    let right_width = Span::raw(right.as_str()).width() as u16;
     let [left_area, right_area] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(right.len() as u16)])
-            .areas(area);
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
 
     if let Some(text) = &app.search {
         let line = Line::from(vec![
@@ -852,20 +905,21 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_help(frame: &mut Frame, app: &mut App) {
     let screen = frame.area();
-    let key_width = BINDINGS
+    let bindings = help_lines(&app.keys);
+    let key_width = bindings
         .iter()
         .map(|(k, _)| k.chars().count())
         .max()
         .unwrap_or(0);
-    let mut lines: Vec<Line> = BINDINGS
-        .iter()
+    let mut lines: Vec<Line> = bindings
+        .into_iter()
         .map(|(keys, what)| {
             Line::from(vec![
                 Span::styled(
                     format!(" {keys:<key_width$}  "),
                     Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(*what),
+                Span::raw(what),
             ])
         })
         .collect();
@@ -876,6 +930,16 @@ fn render_help(frame: &mut Frame, app: &mut App) {
     ));
     let width = (lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4).min(screen.width);
     let height = (lines.len() as u16 + 2).min(screen.height);
+    // Short screens: the help scrolls (↑ ↓, PgUp/PgDn, wheel).
+    let visible = height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(visible) as u16;
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let more = match (app.help_scroll > 0, app.help_scroll < max_scroll) {
+        (true, true) => " ↑ more ↓ ",
+        (true, false) => " ↑ more ",
+        (false, true) => " ↓ more ",
+        (false, false) => "",
+    };
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -886,8 +950,22 @@ fn render_help(frame: &mut Frame, app: &mut App) {
     let block = Block::bordered()
         .border_type(BorderType::Thick)
         .border_style(Style::new().fg(ACCENT))
-        .title(" Help: Esc or ? to close ");
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+        .title(format!(
+            " Help: {} or {} to close ",
+            app.keys.label(Command::Back),
+            app.keys.label(Command::Help)
+        ));
+    let block = if more.is_empty() {
+        block
+    } else {
+        block.title_bottom(Line::from(more).right_aligned())
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((app.help_scroll, 0)),
+        area,
+    );
     // The overlay is modal: it catches every click (a click closes it).
     app.hits.push(screen, Target::Help);
 }
@@ -979,7 +1057,7 @@ mod tests {
             assert_eq!(app.hits.at(rect.x, rect.y), Some(Target::Button(button)));
             assert_eq!(
                 rect.width as usize,
-                Span::raw(button_label(button, app.selected_item())).width()
+                Span::raw(button_label(button, app.selected_item(), &app.keys)).width()
             );
         }
         // the list border belongs to the list pane, not to a row
@@ -1008,7 +1086,7 @@ mod tests {
     fn help_overlay_lists_bindings_and_captures_clicks() {
         let mut app = movies_app();
         app.handle_action(Action::Help);
-        let screen = draw(&mut app, 110, 30);
+        let screen = draw(&mut app, 110, 40);
         assert!(screen.contains("Help"), "{screen}");
         assert!(screen.contains("Tab / Shift+Tab"), "{screen}");
         assert!(screen.contains("toggle this help"), "{screen}");
@@ -1213,34 +1291,118 @@ mod tests {
         assert!(out.contains("Enter search · Esc cancel"), "{out}");
     }
 
+    /// Every bindable command on a long key (`Ctrl+Alt+F1`, …).
+    fn long_keys() -> KeyMap {
+        use crate::config::KeyList;
+        let names = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
+        let config = Command::all()
+            .enumerate()
+            .map(|(i, c)| {
+                let mods =
+                    ["ctrl+alt+", "ctrl+shift+", "alt+shift+", "ctrl+alt+shift+"][i / names.len()];
+                let key = format!("{mods}{}", names[i % names.len()]);
+                (c.name().to_string(), KeyList::One(key))
+            })
+            .collect();
+        KeyMap::from_config(&config).unwrap()
+    }
+
     #[test]
     fn all_action_buttons_stay_whole_on_narrow_screens() {
-        let mut app = movies_app(); // long labels: Mark unplayed, Unfavorite
-        for width in [80, 110, 160] {
-            let screen = draw(&mut app, width, 24);
-            for button in app.visible_buttons() {
-                let label = button_label(button, app.selected_item());
-                assert!(screen.contains(label), "{width} cols: {label}\n{screen}");
+        for keys in [KeyMap::default(), long_keys()] {
+            let mut app = movies_app(); // long labels: Mark unplayed, Unfavorite
+            app.keys = keys;
+            for width in [80, 110, 160] {
+                let screen = draw(&mut app, width, 24);
+                for button in app.visible_buttons() {
+                    let label = button_label(button, app.selected_item(), &app.keys);
+                    assert!(screen.contains(&label), "{width} cols: {label}\n{screen}");
+                }
             }
         }
     }
 
     #[test]
     fn player_bar_wraps_and_shows_shuffle_and_repeat() {
+        for keys in [KeyMap::default(), long_keys()] {
+            let mut app = movies_app();
+            app.keys = keys;
+            app.handle_action(Action::Down); // a movie
+            app.handle_action(Action::Down);
+            app.handle_action(Action::Up);
+            app.handle_action(Action::Play);
+            app.handle_action(Action::CycleRepeat);
+            for width in [80, 110] {
+                let out = draw(&mut app, width, 30);
+                for button in PlayerButton::ALL {
+                    let label = player_label(button, false, app.repeat, &app.keys);
+                    assert!(out.contains(&label), "{width} cols: {label}\n{out}");
+                }
+                assert!(out.contains("↻ Repeat: all ("), "{out}");
+            }
+        }
         let mut app = movies_app();
-        app.handle_action(Action::Down); // a movie
-        app.handle_action(Action::Down);
-        app.handle_action(Action::Up);
         app.handle_action(Action::Play);
         app.handle_action(Action::CycleRepeat);
-        for width in [80, 110] {
-            let out = draw(&mut app, width, 30);
-            for button in PlayerButton::ALL {
-                let label = player_label(button, false, app.repeat);
-                assert!(out.contains(label), "{width} cols: {label}\n{out}");
-            }
-            assert!(out.contains("↻ Repeat: all (R)"), "{out}");
-        }
+        assert!(draw(&mut app, 110, 30).contains("↻ Repeat: all (R)"));
+    }
+
+    #[test]
+    fn labels_show_the_configured_keys() {
+        use crate::config::KeyList;
+        let config = [
+            ("play", KeyList::Many(vec!["Enter".into(), "p".into()])),
+            ("activate", KeyList::One("Space".into())),
+            ("mark_played", KeyList::One("ctrl+w".into())),
+            ("next", KeyList::Many(vec!["N".into(), "Right".into()])),
+            ("open", KeyList::One("l".into())),
+            ("pause", KeyList::One("Space".into())),
+            ("search", KeyList::One("ctrl+f".into())),
+            ("sort", KeyList::One("F2".into())),
+            ("filter", KeyList::One("F3".into())),
+            ("quit", KeyList::One("ctrl+q".into())),
+            ("help", KeyList::One("F1".into())),
+            (
+                "back",
+                KeyList::Many(vec!["Backspace".into(), "Esc".into()]),
+            ),
+        ];
+        let config = config
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        // Space for both activate and pause is a conflict…
+        let err = KeyMap::from_config(&config).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("\"Space\" is bound to both activate and pause")
+        );
+        // …so pause gets its own key
+        let mut config = config;
+        config.insert("pause".into(), KeyList::One("ctrl+p".into()));
+        let mut app = movies_app();
+        app.keys = KeyMap::from_config(&config).unwrap();
+        let out = draw(&mut app, 110, 24);
+        assert!(out.contains("[▶ Play (Enter)]"), "{out}");
+        assert!(out.contains("[✓ Mark unplayed (Ctrl+W)]"), "{out}");
+        assert!(
+            out.contains("[★ Unfavorite (f)]"),
+            "unchanged default\n{out}"
+        );
+        assert!(out.contains("[Ctrl+F Search]"), "{out}");
+        assert!(out.contains("[⇅ Name ↑ (F2)] [⚲ Filter (F3)]"), "{out}");
+        assert!(out.contains("F1 help  Ctrl+Q quit"), "{out}");
+
+        app.handle_action(Action::Play);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("▷ Next (N)"), "{out}");
+        assert!(out.contains("‖ Pause (Ctrl+P)"), "{out}");
+
+        app.handle_action(Action::Help);
+        let out = draw(&mut app, 110, 40);
+        assert!(out.contains("Help: Backspace or F1 to close"), "{out}");
+        assert!(out.contains("N / →"), "{out}");
+        assert!(out.contains("Ctrl+Q / Ctrl+C"), "{out}");
     }
 
     #[test]
@@ -1387,5 +1549,28 @@ mod tests {
                 .rect_of(Target::ArtistLink(LinkFrom::Selected))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn help_scrolls_on_short_screens() {
+        let mut app = movies_app();
+        app.handle_action(Action::Help);
+        let screen = draw(&mut app, 120, 24);
+        assert!(screen.contains("move up"), "{screen}");
+        assert!(screen.contains("↓ more"), "{screen}");
+        assert!(!screen.contains("toggle this help"), "{screen}");
+        app.handle_action(Action::End);
+        let screen = draw(&mut app, 120, 24);
+        assert!(
+            screen.contains("toggle this help") && screen.contains("quit"),
+            "{screen}"
+        );
+        assert!(!screen.contains("move up"), "{screen}");
+        assert!(screen.contains("↑ more"), "{screen}");
+        // tall enough: no scrolling, no hint
+        app.handle_action(Action::Help);
+        app.handle_action(Action::Help);
+        let screen = draw(&mut app, 120, 60);
+        assert!(!screen.contains("more"), "{screen}");
     }
 }
