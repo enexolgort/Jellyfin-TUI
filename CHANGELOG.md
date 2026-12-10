@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Added
 - Resume or start over: Play says [▶ Resume (p)] when there is a saved position,
   and [⟲ From start (P)] (or `P`) plays from the beginning.
