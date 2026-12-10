@@ -27,6 +27,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # GitHub's macOS runners are often out of capacity: don't block on them
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
