@@ -1,6 +1,6 @@
 //! Translate terminal input (keys, mouse) into [`Action`]s.
 
-use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP, ViewerButton};
+use super::action::{Action, Button, LinkFrom, Pane, PlayerButton, SEEK_STEP, ViewerButton};
 use super::app::TextKey;
 use super::hit::{ClickTracker, HitMap};
 use ratatui::crossterm::event::{
@@ -33,6 +33,10 @@ pub enum Target {
     SearchButton,
     /// The sort button on the list pane.
     SortButton,
+    /// An artist name (details pane or player bar): opens the artist.
+    ArtistLink(LinkFrom),
+    /// A track title or album name: opens the album.
+    AlbumLink(LinkFrom),
     /// The filter button on the list pane.
     FilterButton,
 }
@@ -45,6 +49,10 @@ impl Target {
             // the wheel over the photo viewer steps through photos
             Target::Viewer | Target::ViewerButton(_) => Some(Pane::List),
             Target::SortButton | Target::FilterButton => Some(Pane::List),
+            Target::ArtistLink(LinkFrom::Selected) | Target::AlbumLink(LinkFrom::Selected) => {
+                Some(Pane::Details)
+            }
+            Target::ArtistLink(LinkFrom::Playing) | Target::AlbumLink(LinkFrom::Playing) => None,
             Target::Help | Target::PlayerButton(_) | Target::Progress | Target::SearchButton => {
                 None
             }
@@ -63,6 +71,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("Enter / → / l", "open (Enter/Space press a focused button)"),
     ("Backspace / Esc / ← / h", "back (Esc closes help first)"),
     ("Tab / Shift+Tab", "cycle focus: list, buttons"),
+    ("a", "go to the artist (selected or playing track)"),
+    ("A", "go to the album, with the track selected"),
     ("o", "sort the list (name, date added, rating…)"),
     ("F", "filter the list (unplayed, favorites, genre)"),
     ("p", "play (resumes where you left off)"),
@@ -122,6 +132,8 @@ pub fn key_to_action(key: KeyEvent) -> Option<Action> {
             's' => Some(Action::Stop),
             '/' => Some(Action::Search),
             'o' => Some(Action::SortMenu),
+            'a' => Some(Action::GoToArtist(None)),
+            'A' => Some(Action::GoToAlbum(None)),
             'F' => Some(Action::FilterMenu),
             'r' => Some(Action::Refresh),
             '?' => Some(Action::Help),
@@ -200,6 +212,8 @@ pub fn mouse_to_action(
                 Target::Viewer => return None,
                 Target::SearchButton => Action::Search,
                 Target::SortButton => Action::SortMenu,
+                Target::ArtistLink(from) => Action::GoToArtist(Some(from)),
+                Target::AlbumLink(from) => Action::GoToAlbum(Some(from)),
                 Target::FilterButton => Action::FilterMenu,
                 Target::Progress => {
                     let rect = hits.rect_of(Target::Progress)?;

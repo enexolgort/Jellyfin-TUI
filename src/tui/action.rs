@@ -110,6 +110,15 @@ pub enum Pane {
     Details,
 }
 
+/// Which item a link (artist, album) refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFrom {
+    /// The item selected in the list (details pane).
+    Selected,
+    /// The item playing (player bar).
+    Playing,
+}
+
 /// The element that has keyboard focus. Exactly one at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -152,6 +161,11 @@ pub enum Action {
     Play,
     /// Play ignoring the resume position.
     PlayFromStart,
+    /// Open the artist of an item; `None` (keyboard): the playing item when the
+    /// player bar has focus, else the selected one, else whichever has an artist.
+    GoToArtist(Option<LinkFrom>),
+    /// Open the album of an item (and select the track); `None` as above.
+    GoToAlbum(Option<LinkFrom>),
     /// Open the sort menu of the list.
     SortMenu,
     /// Open the filter menu of the list.

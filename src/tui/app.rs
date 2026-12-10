@@ -1,7 +1,7 @@
 //! App state and its transitions. No I/O: actions and network results go in,
 //! [`Effect`]s (requests for I/O) come out and are executed by the event loop.
 
-use super::action::{Action, Button, Focus, Pane};
+use super::action::{Action, Button, Focus, LinkFrom, Pane};
 use super::hit::HitMap;
 use super::images::{ImageEntry, ImageKey, ImageSize, Images};
 use super::input::Target;
@@ -130,6 +130,9 @@ pub struct Level {
     pub offset: usize,
     pub loading: bool,
     pub error: Option<String>,
+    /// Select this item once a page containing it arrives (e.g. a track when
+    /// opening its album).
+    select_id: Option<String>,
 }
 
 impl Level {
@@ -144,6 +147,7 @@ impl Level {
             offset: 0,
             loading: false,
             error: None,
+            select_id: None,
         }
     }
 
@@ -855,6 +859,12 @@ impl App {
                     Ok(page) => {
                         let received = page.items.len();
                         level.items.extend(page.items);
+                        if let Some(id) = level.select_id.take() {
+                            match level.items.iter().position(|i| i.id == id) {
+                                Some(index) => level.selected = index,
+                                None => level.select_id = Some(id), // maybe on a later page
+                            }
+                        }
                         level.total = Some(if level.source.paginated() && received > 0 {
                             page.total_record_count.max(level.items.len() as u32)
                         } else {
@@ -952,6 +962,8 @@ impl App {
             Action::PressViewer(_) => Vec::new(), // only drawn while the viewer is open
             Action::ChooseTracks => self.choose_tracks(),
             Action::PlayFromStart => self.play_with(true),
+            Action::GoToArtist(from) => self.go_to_artist(from),
+            Action::GoToAlbum(from) => self.go_to_album(from),
             Action::SortMenu => self.open_menu(MenuKind::Sort),
             Action::FilterMenu => self.open_menu(MenuKind::Filter),
             Action::ToggleShuffle => {
@@ -1406,6 +1418,72 @@ impl App {
                 self.stop_with(AfterStop::Halt)
             }
         }
+    }
+
+    /// The item a link refers to, if it has what `has` needs.
+    fn link_item(&self, from: Option<LinkFrom>, has: fn(&BaseItem) -> bool) -> Option<BaseItem> {
+        let selected = self.selected_item().filter(|i| has(i)).cloned();
+        let playing = self
+            .now_playing
+            .as_ref()
+            .map(|np| np.item.clone())
+            .filter(has);
+        match from {
+            Some(LinkFrom::Selected) => selected,
+            Some(LinkFrom::Playing) => playing,
+            None if matches!(self.focus, Focus::Player(_)) => playing.or(selected),
+            None => selected.or(playing),
+        }
+    }
+
+    /// Open the albums of an item's artist.
+    fn go_to_artist(&mut self, from: Option<LinkFrom>) -> Vec<Effect> {
+        let Some(item) = self.link_item(from, |i| i.artist_link().is_some()) else {
+            self.info("No artist to go to");
+            return Vec::new();
+        };
+        let Some(artist) = item.artist_link().cloned() else {
+            return Vec::new();
+        };
+        let source = Source::ArtistAlbums {
+            artist_id: artist.id,
+        };
+        if self.level().is_some_and(|l| l.source == source) {
+            self.focus = Focus::List; // already there
+            return Vec::new();
+        }
+        self.viewer = false;
+        self.push_level(artist.name, source)
+    }
+
+    /// Open an item's album, with the item (a track) selected.
+    fn go_to_album(&mut self, from: Option<LinkFrom>) -> Vec<Effect> {
+        let Some(item) = self.link_item(from, |i| i.album_link().is_some()) else {
+            self.info("No album to go to");
+            return Vec::new();
+        };
+        let Some((album_id, name)) = item.album_link() else {
+            return Vec::new();
+        };
+        let source = Source::Tracks {
+            album_id: album_id.to_string(),
+        };
+        let name = name.to_string();
+        self.viewer = false;
+        if let Some(level) = self.stack.last_mut().filter(|l| l.source == source) {
+            // already in the album: just select the track
+            if let Some(index) = level.items.iter().position(|i| i.id == item.id) {
+                level.selected = index;
+                self.details_scroll = 0;
+            }
+            self.focus = Focus::List;
+            return Vec::new();
+        }
+        let effects = self.push_level(name, source);
+        if let Some(level) = self.stack.last_mut() {
+            level.select_id = Some(item.id);
+        }
+        effects
     }
 
     /// The folder shown, if its listing can be sorted and filtered.
@@ -3391,5 +3469,100 @@ pub mod tests {
         };
         assert!(app.menu_mouse(click).is_empty());
         assert!(app.menu.is_none());
+    }
+
+    fn linked_track(i: usize) -> BaseItem {
+        BaseItem {
+            album: Some("Blue Album".into()),
+            album_artists: vec![crate::api::models::NameIdPair {
+                name: "Band".into(),
+                id: "ar1".into(),
+            }],
+            ..track(i)
+        }
+    }
+
+    #[test]
+    fn go_to_album_opens_it_with_the_track_selected() {
+        let mut app = showing((0..3).map(linked_track).collect());
+        app.handle_action(Action::Down);
+        app.handle_action(Action::Down); // t2
+        let fx = app.handle_action(Action::GoToAlbum(None));
+        let (level_id, source, _) = fetch_of(&fx);
+        assert_eq!(
+            source,
+            Source::Tracks {
+                album_id: "al1".into()
+            }
+        );
+        assert_eq!(app.level().unwrap().title, "Blue Album");
+        app.handle_event(AppEvent::Page {
+            level_id,
+            start_index: 0,
+            result: Ok(ItemsResult {
+                items: (0..3).map(linked_track).collect(),
+                total_record_count: 3,
+            }),
+        });
+        assert_eq!(app.level().unwrap().selected, 2, "the track is selected");
+
+        // already in the album: selects without loading again
+        app.handle_action(Action::Home);
+        assert!(
+            app.handle_action(Action::GoToAlbum(Some(LinkFrom::Selected)))
+                .is_empty()
+        );
+        assert_eq!(app.stack.len(), 3);
+    }
+
+    #[test]
+    fn go_to_artist_from_the_selection_or_the_player() {
+        let mut app = showing((0..2).map(linked_track).collect());
+        let fx = app.handle_action(Action::GoToArtist(Some(LinkFrom::Selected)));
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::ArtistAlbums {
+                artist_id: "ar1".into()
+            }
+        );
+        assert_eq!(app.level().unwrap().title, "Band");
+        // already there: nothing to load
+        assert!(app.handle_action(Action::GoToArtist(None)).is_empty());
+
+        // from the player bar while browsing something without an artist
+        let mut app = showing(vec![linked_track(0), movie(1)]);
+        app.handle_action(Action::Play);
+        app.handle_action(Action::Down); // the movie
+        let fx = app.handle_action(Action::GoToAlbum(None));
+        assert_eq!(
+            fetch_of(&fx).1,
+            Source::Tracks {
+                album_id: "al1".into()
+            },
+            "falls back to the playing track"
+        );
+        // nothing anywhere: a message
+        let mut app = showing(vec![movie(1)]);
+        assert!(app.handle_action(Action::GoToArtist(None)).is_empty());
+        assert!(app.status.as_ref().unwrap().text.contains("No artist"));
+    }
+
+    #[test]
+    fn keyboard_links_prefer_the_player_when_it_has_focus() {
+        let mut app = showing(vec![linked_track(0), linked_track(1)]);
+        app.handle_action(Action::Play);
+        app.handle_action(Action::Down); // t1 selected, t0 playing
+        app.focus = Focus::Player(crate::tui::action::PlayerButton::ALL[0]);
+        let fx = app.handle_action(Action::GoToAlbum(None));
+        let (level_id, _, _) = fetch_of(&fx);
+        app.handle_event(AppEvent::Page {
+            level_id,
+            start_index: 0,
+            result: Ok(ItemsResult {
+                items: (0..2).map(linked_track).collect(),
+                total_record_count: 2,
+            }),
+        });
+        assert_eq!(app.level().unwrap().selected, 0, "the playing track");
     }
 }
