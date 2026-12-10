@@ -1,5 +1,7 @@
 # jellyfin-tui
 
+[![CI](https://github.com/enexolgort/Jellyfin-TUI/actions/workflows/ci.yml/badge.svg)](https://github.com/enexolgort/Jellyfin-TUI/actions/workflows/ci.yml)
+
 A terminal client for [Jellyfin](https://jellyfin.org): browse your libraries from the
 keyboard or mouse and play media through `mpv`, with watch progress synced back to the server.
 
