@@ -1,8 +1,9 @@
 //! Translate terminal input (keys, mouse) into [`Action`]s.
 
-use super::action::{Action, Button, Pane, PlayerButton, SEEK_STEP, ViewerButton};
+use super::action::{Action, Button, Pane, PlayerButton, ViewerButton};
 use super::app::TextKey;
 use super::hit::{ClickTracker, HitMap};
+use super::keymap::{Command, KeyMap};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -52,99 +53,86 @@ impl Target {
     }
 }
 
-/// Every key binding, as shown in the help overlay. Keep in sync with [`key_to_action`]
-/// (a test checks that each listed key maps to an action).
-pub const BINDINGS: &[(&str, &str)] = &[
-    ("↑ / k", "move up"),
-    ("↓ / j", "move down"),
-    ("PgUp / PgDn", "page up / down"),
-    ("g / Home", "first item"),
-    ("G / End", "last item"),
-    ("Enter / → / l", "open (Enter/Space press a focused button)"),
-    ("Backspace / Esc / ← / h", "back (Esc closes help first)"),
-    ("Tab / Shift+Tab", "cycle focus: list, buttons"),
-    ("o", "sort the list (name, date added, rating…)"),
-    ("F", "filter the list (unplayed, favorites, genre)"),
-    ("p", "play (resumes where you left off)"),
-    ("P", "play from the start"),
-    ("t", "choose audio / subtitles, then play"),
-    ("w", "mark played / unplayed"),
-    ("f", "favorite / unfavorite"),
-    ("x", "pause / resume playback"),
-    ("[ / ]", "seek back / forward 10 s"),
-    ("n", "next in queue (or next episode)"),
-    ("b", "previous (restarts if past 5 s)"),
-    ("s", "stop playback, clear the queue"),
-    ("S", "shuffle on / off"),
-    ("R", "repeat: off → all → one"),
-    ("/", "search (Enter searches, Esc cancels)"),
-    ("r", "reload list"),
-    ("← / →", "photo viewer: previous / next photo (Esc closes)"),
-    ("?", "toggle this help"),
-    ("q / Ctrl+C", "quit"),
+/// The help overlay: which commands (their keys joined) do what.
+const HELP: &[(&[Command], &str)] = &[
+    (&[Command::Up], "move up"),
+    (&[Command::Down], "move down"),
+    (&[Command::PageUp, Command::PageDown], "page up / down"),
+    (&[Command::First], "first item"),
+    (&[Command::Last], "last item"),
+    (&[Command::Open], "open the selected item"),
+    (&[Command::Activate], "open, or press the focused button"),
+    (&[Command::Back], "back (closes help first)"),
     (
-        "mouse",
-        "click selects, double-click opens, wheel scrolls, click progress to seek",
+        &[Command::FocusNext, Command::FocusPrev],
+        "cycle focus: list, buttons",
     ),
+    (
+        &[Command::Sort],
+        "sort the list (name, date added, rating…)",
+    ),
+    (
+        &[Command::Filter],
+        "filter the list (unplayed, favorites, genre)",
+    ),
+    (&[Command::Play], "play (resumes where you left off)"),
+    (&[Command::PlayFromStart], "play from the start"),
+    (&[Command::Tracks], "choose audio / subtitles, then play"),
+    (&[Command::MarkPlayed], "mark played / unplayed"),
+    (&[Command::Favorite], "favorite / unfavorite"),
+    (&[Command::Pause], "pause / resume playback"),
+    (
+        &[Command::SeekBack, Command::SeekForward],
+        "seek back / forward 10 s",
+    ),
+    (&[Command::Next], "next in queue (or next episode)"),
+    (&[Command::Previous], "previous (restarts if past 5 s)"),
+    (&[Command::Stop], "stop playback, clear the queue"),
+    (&[Command::Shuffle], "shuffle on / off"),
+    (&[Command::Repeat], "repeat: off → all → one"),
+    (&[Command::Search], "search (Enter searches, Esc cancels)"),
+    (&[Command::Refresh], "reload list"),
+    (&[Command::Help], "toggle this help"),
 ];
 
-/// Map a key press to an action. Shift is ignored for characters (`G`, `?`).
-pub fn key_to_action(key: KeyEvent) -> Option<Action> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    if let KeyCode::Char(c) = key.code {
-        if ctrl {
-            return matches!(c, 'c' | 'C').then_some(Action::Quit);
-        }
-        if alt {
-            return None;
-        }
-        return match c {
-            'k' => Some(Action::Up),
-            'j' => Some(Action::Down),
-            'g' => Some(Action::Home),
-            'G' => Some(Action::End),
-            'l' => Some(Action::Open),
-            'h' => Some(Action::Back),
-            ' ' => Some(Action::Activate),
-            'p' => Some(Action::Play),
-            'P' => Some(Action::PlayFromStart),
-            'S' => Some(Action::ToggleShuffle),
-            'R' => Some(Action::CycleRepeat),
-            't' => Some(Action::ChooseTracks),
-            'w' => Some(Action::TogglePlayed),
-            'f' => Some(Action::ToggleFavorite),
-            'x' => Some(Action::TogglePause),
-            '[' => Some(Action::SeekBy(-SEEK_STEP)),
-            ']' => Some(Action::SeekBy(SEEK_STEP)),
-            'n' => Some(Action::Next),
-            'b' => Some(Action::Previous),
-            's' => Some(Action::Stop),
-            '/' => Some(Action::Search),
-            'o' => Some(Action::SortMenu),
-            'F' => Some(Action::FilterMenu),
-            'r' => Some(Action::Refresh),
-            '?' => Some(Action::Help),
-            'q' => Some(Action::Quit),
-            _ => None,
-        };
+/// Every key binding as shown in the help overlay: (keys, what they do).
+pub fn help_lines(keys: &KeyMap) -> Vec<(String, String)> {
+    let mut lines: Vec<(String, String)> = HELP
+        .iter()
+        .map(|(commands, what)| {
+            let shown = commands
+                .iter()
+                .map(|c| keys.labels(*c))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            (shown, what.to_string())
+        })
+        .collect();
+    lines.insert(
+        lines.len() - 1,
+        (
+            "← / →".into(),
+            format!(
+                "photo viewer: previous / next photo ({} closes)",
+                viewer_close_key(keys)
+            ),
+        ),
+    );
+    let mut quit = keys.labels(Command::Quit);
+    if !quit.split(" / ").any(|k| k == "Ctrl+C") {
+        quit.push_str(" / Ctrl+C");
     }
-    Some(match key.code {
-        KeyCode::Up => Action::Up,
-        KeyCode::Down => Action::Down,
-        KeyCode::PageUp => Action::PageUp,
-        KeyCode::PageDown => Action::PageDown,
-        KeyCode::Home => Action::Home,
-        KeyCode::End => Action::End,
-        KeyCode::Enter => Action::Activate,
-        KeyCode::Right => Action::Open,
-        KeyCode::Left | KeyCode::Backspace | KeyCode::Esc => Action::Back,
-        KeyCode::Tab => Action::FocusNext,
-        KeyCode::BackTab => Action::FocusPrev,
-        KeyCode::F(1) => Action::Help,
-        KeyCode::F(5) => Action::Refresh,
-        _ => return None,
-    })
+    lines.push((quit, "quit".into()));
+    lines.push((
+        "mouse".into(),
+        "click selects, double-click opens, wheel scrolls, click progress to seek".into(),
+    ));
+    lines
+}
+
+/// Map a key press to an action with the configured keys (Ctrl+C always quits).
+pub fn key_to_action(keys: &KeyMap, key: KeyEvent) -> Option<Action> {
+    keys.action(key)
 }
 
 /// Keys while the search box is open: text editing only.
@@ -164,17 +152,37 @@ pub fn text_key(key: KeyEvent) -> Option<TextKey> {
     }
 }
 
-/// Keys while the photo viewer is open: ←/→ (and h/l) step through photos
-/// instead of going back / opening.
-pub fn viewer_key_to_action(key: KeyEvent) -> Option<Action> {
+/// Keys while the photo viewer is open: ← / → always step through photos (instead
+/// of going back / opening), and so do `h` / `l` unless the config binds them to
+/// something other than back / open. Every other key works as configured: the
+/// keys of `back` and `quit` close the viewer, `help` opens the help, and
+/// `next` / `previous` (like the other movement keys) step through photos.
+pub fn viewer_key_to_action(keys: &KeyMap, key: KeyEvent) -> Option<Action> {
+    let configured = keys.action(key);
     if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
         match key.code {
-            KeyCode::Left | KeyCode::Char('h') => return Some(Action::Previous),
-            KeyCode::Right | KeyCode::Char('l') => return Some(Action::Next),
+            KeyCode::Left => return Some(Action::Previous),
+            KeyCode::Right => return Some(Action::Next),
+            KeyCode::Char('h') if matches!(configured, None | Some(Action::Back)) => {
+                return Some(Action::Previous);
+            }
+            KeyCode::Char('l') if matches!(configured, None | Some(Action::Open)) => {
+                return Some(Action::Next);
+            }
             _ => {}
         }
     }
-    key_to_action(key)
+    configured
+}
+
+/// The key shown on the viewer's Close button: the first `back` key the viewer
+/// does not take for stepping, else the first `quit` key (which closes it too).
+pub fn viewer_close_key(keys: &KeyMap) -> String {
+    [Command::Back, Command::Quit]
+        .into_iter()
+        .flat_map(|c| keys.keys(c).iter().map(move |k| (c, *k)))
+        .find(|(c, k)| viewer_key_to_action(keys, k.event()) == Some(c.action()))
+        .map_or_else(|| "Ctrl+C".into(), |(_, k)| k.to_string())
 }
 
 /// Map a mouse event to an action using the hit map of the last render.
@@ -264,9 +272,16 @@ mod tests {
             ),
         ];
         for (k, expected) in cases {
-            assert_eq!(key_to_action(k), Some(expected), "{k:?}");
+            assert_eq!(
+                key_to_action(&KeyMap::default(), k),
+                Some(expected),
+                "{k:?}"
+            );
         }
-        assert_eq!(key_to_action(key(KeyCode::Char('z'))), None);
+        assert_eq!(
+            key_to_action(&KeyMap::default(), key(KeyCode::Char('z'))),
+            None
+        );
         let player = [
             ('x', Action::TogglePause),
             ('[', Action::SeekBy(-10)),
@@ -276,26 +291,84 @@ mod tests {
             ('s', Action::Stop),
         ];
         for (c, expected) in player {
-            assert_eq!(key_to_action(key(KeyCode::Char(c))), Some(expected), "{c}");
+            assert_eq!(
+                key_to_action(&KeyMap::default(), key(KeyCode::Char(c))),
+                Some(expected),
+                "{c}"
+            );
         }
         assert_eq!(
-            key_to_action(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            key_to_action(
+                &KeyMap::default(),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)
+            ),
             None
         );
     }
 
     #[test]
     fn help_lists_single_character_keys_that_work() {
-        for (keys, _) in BINDINGS {
-            for k in keys.split(" / ") {
+        let keys = KeyMap::default();
+        for (shown, _) in help_lines(&keys) {
+            for k in shown.split(" / ") {
                 let mut chars = k.chars();
                 if let (Some(c), None) = (chars.next(), chars.next())
                     && c.is_ascii_graphic()
                 {
-                    assert!(key_to_action(key(KeyCode::Char(c))).is_some(), "{c}");
+                    assert!(key_to_action(&keys, key(KeyCode::Char(c))).is_some(), "{c}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn help_shows_every_command_with_the_configured_keys() {
+        let covered: Vec<Command> = HELP
+            .iter()
+            .flat_map(|(c, _)| c.iter().copied())
+            .chain([Command::Quit])
+            .collect();
+        for command in Command::all() {
+            assert!(covered.contains(&command), "{command:?} missing from help");
+        }
+        let lines = help_lines(&KeyMap::default());
+        let find = |what: &str| {
+            lines
+                .iter()
+                .find(|(_, w)| w.starts_with(what))
+                .map(|(k, _)| k.clone())
+                .unwrap()
+        };
+        assert_eq!(find("move up"), "↑ / k");
+        assert_eq!(find("back"), "Esc / Backspace / ← / h");
+        assert_eq!(find("cycle focus"), "Tab / Shift+Tab");
+        assert_eq!(find("page up"), "PgUp / PgDn");
+        assert_eq!(find("seek"), "[ / ]");
+        assert_eq!(find("quit"), "q / Ctrl+C");
+
+        let custom = KeyMap::from_config(
+            &[
+                (
+                    "quit".to_string(),
+                    crate::config::KeyList::One("ctrl+q".into()),
+                ),
+                (
+                    "back".to_string(),
+                    crate::config::KeyList::Many(vec!["Left".into(), "Backspace".into()]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let lines = help_lines(&custom);
+        assert!(lines.contains(&("Ctrl+Q / Ctrl+C".into(), "quit".into())));
+        assert!(lines.contains(&("← / Backspace".into(), "back (closes help first)".into())));
+        // ← steps in the photo viewer, so Backspace is what closes it
+        assert!(
+            lines.iter().any(|(_, w)| w.contains("(Backspace closes)")),
+            "{lines:?}"
+        );
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -434,24 +507,107 @@ mod tests {
 
     #[test]
     fn viewer_arrows_step_through_photos() {
+        let keys = KeyMap::default();
         assert_eq!(
-            viewer_key_to_action(key(KeyCode::Left)),
+            viewer_key_to_action(&keys, key(KeyCode::Left)),
             Some(Action::Previous)
         );
         assert_eq!(
-            viewer_key_to_action(key(KeyCode::Right)),
+            viewer_key_to_action(&keys, key(KeyCode::Right)),
             Some(Action::Next)
         );
         assert_eq!(
-            viewer_key_to_action(key(KeyCode::Char('l'))),
+            viewer_key_to_action(&keys, key(KeyCode::Char('l'))),
             Some(Action::Next)
         );
-        assert_eq!(viewer_key_to_action(key(KeyCode::Esc)), Some(Action::Back));
+        assert_eq!(
+            viewer_key_to_action(&keys, key(KeyCode::Char('h'))),
+            Some(Action::Previous)
+        );
+        assert_eq!(
+            viewer_key_to_action(&keys, key(KeyCode::Esc)),
+            Some(Action::Back)
+        );
+        assert_eq!(viewer_close_key(&keys), "Esc");
+    }
+
+    #[test]
+    fn viewer_follows_rebound_back_quit_and_help() {
+        use crate::config::KeyList;
+        let keys = KeyMap::from_config(
+            &[
+                ("back", KeyList::Many(vec!["Left".into(), "z".into()])),
+                ("quit", KeyList::One("ctrl+q".into())),
+                ("help", KeyList::One("h".into())),
+                ("first", KeyList::One("Home".into())),
+                ("open", KeyList::One("Right".into())),
+                ("last", KeyList::One("l".into())),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        )
+        .unwrap();
+        let ev = |c: char| key(KeyCode::Char(c));
+        // ← still steps; z (the other back key) closes; Esc is no longer bound
+        assert_eq!(
+            viewer_key_to_action(&keys, key(KeyCode::Left)),
+            Some(Action::Previous)
+        );
+        assert_eq!(viewer_key_to_action(&keys, ev('z')), Some(Action::Back));
+        assert_eq!(viewer_key_to_action(&keys, key(KeyCode::Esc)), None);
+        assert_eq!(viewer_close_key(&keys), "z");
+        assert_eq!(viewer_key_to_action(&keys, ev('q')), None);
+        assert_eq!(
+            viewer_key_to_action(
+                &keys,
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)
+            ),
+            Some(Action::Quit)
+        );
+        // h / l bound to other actions are no longer photo steps
+        assert_eq!(viewer_key_to_action(&keys, ev('h')), Some(Action::Help));
+        assert_eq!(viewer_key_to_action(&keys, ev('l')), Some(Action::End));
+        // with back only on ←, the quit key is shown as the way out
+        let only_left = KeyMap::from_config(
+            &[("back".to_string(), KeyList::One("Left".into()))]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(viewer_close_key(&only_left), "q");
+    }
+
+    #[test]
+    fn keys_follow_the_configured_map() {
+        use crate::config::KeyList;
+        let keys = KeyMap::from_config(
+            &[("play".to_string(), KeyList::One("Enter".into()))]
+                .into_iter()
+                .chain([("activate".to_string(), KeyList::One("Space".into()))])
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            key_to_action(&keys, key(KeyCode::Enter)),
+            Some(Action::Play)
+        );
+        assert_eq!(key_to_action(&keys, key(KeyCode::Char('p'))), None);
+        assert_eq!(
+            key_to_action(
+                &keys,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Some(Action::Quit)
+        );
     }
 
     #[test]
     fn search_keys_and_button() {
-        assert_eq!(key_to_action(key(KeyCode::Char('/'))), Some(Action::Search));
+        assert_eq!(
+            key_to_action(&KeyMap::default(), key(KeyCode::Char('/'))),
+            Some(Action::Search)
+        );
         assert_eq!(text_key(key(KeyCode::Char('q'))), Some(TextKey::Char('q')));
         assert_eq!(text_key(key(KeyCode::Enter)), Some(TextKey::Enter));
         assert_eq!(text_key(key(KeyCode::Esc)), Some(TextKey::Esc));

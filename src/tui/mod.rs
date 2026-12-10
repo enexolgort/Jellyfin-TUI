@@ -2,6 +2,7 @@
 //!
 //! - `action` — the `Action` enum every input is translated into
 //! - `input` — key → Action and mouse → Action (via [`hit`])
+//! - `keymap` — configurable keys: defaults plus the config's `[keys]` table
 //! - `hit` — reusable hit-testing and double-click detection
 //! - `app` — state and transitions (`App::handle_action`), no I/O
 //! - `ui` — rendering
@@ -16,6 +17,7 @@ pub mod app;
 pub mod hit;
 pub mod images;
 pub mod input;
+pub mod keymap;
 pub mod media;
 pub mod menu;
 #[cfg(target_os = "linux")]
@@ -46,6 +48,13 @@ pub async fn run(
     client: Client,
     views_file: &Path,
 ) -> Result<()> {
+    // Check the keys first: a bad `[keys]` table stops before the terminal is touched.
+    let keys = keymap::KeyMap::from_config(&config.keys).map_err(|e| {
+        let file = crate::config::Paths::from_xdg().map_or("the config file".into(), |p| {
+            p.config_file.display().to_string()
+        });
+        anyhow::anyhow!("invalid [keys] in {file} (see docs/KEYBINDINGS.md):\n{e}")
+    })?;
     // Ask the terminal which image protocol it speaks before the TUI owns stdin;
     // without an answer (e.g. inside some multiplexers), fall back to half-blocks.
     let picker = config.images.then(|| {
@@ -58,6 +67,7 @@ pub async fn run(
     });
     let mut app = App::new(session.server_url.clone(), session.user_name.clone());
     app.autoplay = config.autoplay;
+    app.keys = keys;
     app.images = images::Images::new(picker);
     app.views = crate::config::load_views(views_file);
     let mut guard = terminal::TerminalGuard::new(config.mouse)?;
@@ -124,9 +134,9 @@ async fn event_loop(
                         input::text_key(key).map(|k| app.handle_text(k)).unwrap_or_default()
                     } else {
                         let action = if app.viewer {
-                            input::viewer_key_to_action(key)
+                            input::viewer_key_to_action(&app.keys, key)
                         } else {
-                            input::key_to_action(key)
+                            input::key_to_action(&app.keys, key)
                         };
                         action.map(|a| app.handle_action(a)).unwrap_or_default()
                     }

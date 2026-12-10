@@ -1,6 +1,8 @@
 //! The single action layer: keys and mouse clicks are both translated into an
 //! [`Action`]; the app only ever handles actions.
 
+use super::keymap::Command;
+
 /// A button in the action bar under the details pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -30,6 +32,17 @@ impl Button {
             Button::Tracks => Action::ChooseTracks,
             Button::MarkPlayed => Action::TogglePlayed,
             Button::Favorite => Action::ToggleFavorite,
+        }
+    }
+
+    /// The bindable command whose primary key the button shows.
+    pub fn command(self) -> Command {
+        match self {
+            Button::Play => Command::Play,
+            Button::FromStart => Command::PlayFromStart,
+            Button::Tracks => Command::Tracks,
+            Button::MarkPlayed => Command::MarkPlayed,
+            Button::Favorite => Command::Favorite,
         }
     }
 }
@@ -74,6 +87,20 @@ impl PlayerButton {
             PlayerButton::Next => Action::Next,
             PlayerButton::Shuffle => Action::ToggleShuffle,
             PlayerButton::Repeat => Action::CycleRepeat,
+        }
+    }
+
+    /// The bindable command whose primary key the button shows.
+    pub fn command(self) -> Command {
+        match self {
+            PlayerButton::Previous => Command::Previous,
+            PlayerButton::SeekBack => Command::SeekBack,
+            PlayerButton::PlayPause => Command::Pause,
+            PlayerButton::SeekForward => Command::SeekForward,
+            PlayerButton::Stop => Command::Stop,
+            PlayerButton::Next => Command::Next,
+            PlayerButton::Shuffle => Command::Shuffle,
+            PlayerButton::Repeat => Command::Repeat,
         }
     }
 }
