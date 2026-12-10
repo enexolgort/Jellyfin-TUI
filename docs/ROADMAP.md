@@ -10,7 +10,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Login with username/password: `POST /Users/AuthenticateByName`
 - [x] Login with Quick Connect: `/QuickConnect/Initiate` → poll `/QuickConnect/Connect` → `/Users/AuthenticateWithQuickConnect`
 - [x] Store the access token in `$XDG_DATA_HOME/jellyfin-tui/session.toml` (mode 0600)
-- [ ] OS keyring storage (moved to v0.6.0)
+- [x] OS keyring storage: Secret Service (Linux) / Keychain (macOS), the 0600 file as fallback
 - [x] Logout: `POST /Sessions/Logout`
 - [x] List libraries: `GET /UserViews`
 

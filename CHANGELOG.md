@@ -6,6 +6,19 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- The access token is stored in the OS keyring: the Secret Service on Linux
+  (GNOME Keyring, KWallet, …) or the Keychain on macOS. Without one (SSH,
+  headless) it falls back to `session.toml` as before, and `login` says where
+  the token went and why. `status` shows where it is stored.
+- `JELLYFIN_TUI_NO_KEYRING=1` keeps the token in the file.
+
+### Security
+- The token is no longer written to disk when a keyring is available. Sessions
+  saved by older versions are moved into the keyring on the next start, and
+  the token is removed from `session.toml`. `logout` deletes the keyring entry
+  and the file.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
