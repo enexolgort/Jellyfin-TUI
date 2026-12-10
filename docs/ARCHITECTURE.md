@@ -95,6 +95,17 @@ reply with JSON containing `Address` and `Name`.
 - Non-default views are saved in `views.toml` (data dir) via `Effect::SaveViews`
   and applied by `App::with_saved_view` when a folder opens.
 
+### Genres
+
+- `Source::Genres { parent_id }` pages through `GET /Genres?parentId=` (items of
+  type `Genre` or `MusicGenre`); opening one gives `Source::Genre(GenreQuery)`,
+  `GET /Items?genreIds=…&recursive=true&includeItemTypes=MusicAlbum,Movie,Series`
+  (a genre id only matches its own kind, so one type list serves music and video),
+  limited to the library when browsed from it.
+- `ITEM_FIELDS` asks for `Genres`, which fills `Genres` and `GenreItems` (with
+  ids). The details pane links each one (`Target::GenreLink(from, index)`);
+  `Action::GoToGenre(from, None)` opens the only genre or a `MenuKind::GoToGenre` menu.
+
 ### Gapless music
 
 - After every update `App::preload_effects()` compares `upcoming()` (what

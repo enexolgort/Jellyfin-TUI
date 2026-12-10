@@ -425,6 +425,12 @@ async fn fetch(
                 .album_tracks(user_id, album_id, start_index, limit)
                 .await
         }
+        Source::Genres { parent_id } => {
+            client
+                .genre_list(user_id, parent_id, start_index, limit)
+                .await
+        }
+        Source::Genre(genre) => client.genre_items(user_id, genre, start_index, limit).await,
         Source::ArtistAlbums { artist_id } => {
             client
                 .artist_albums(user_id, artist_id, start_index, limit)

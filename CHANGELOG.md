@@ -6,6 +6,14 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Browse by genre: `e` (or the [♫ Genres] button on a library's list) lists
+  the genres of the library, and opening one lists its albums, or its films
+  and series. On the home screen, `e` uses the selected library.
+- Genres in the details pane (songs, albums, films…): each name opens the
+  genre. `E` does the same from the keyboard, with a menu when there are
+  several. Both keys can be changed (`genres`, `go_to_genre`).
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

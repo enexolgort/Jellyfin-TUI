@@ -239,55 +239,69 @@ fn render_list_buttons(
     title_width: u16,
     view: &crate::api::items::ListView,
 ) {
-    let (sort_key, filter_key) = (
+    let (genres_key, sort_key, filter_key) = (
+        app.keys.label(Command::Genres),
         app.keys.label(Command::Sort),
         app.keys.label(Command::Filter),
     );
+    let genres_full = format!("[♫ Genres ({genres_key})]");
     let sort_full = format!("[⇅ {} ({sort_key})]", sort_label(view));
     let filter_full = match view.filter_summary() {
         Some(summary) => format!("[⚲ {summary} ({filter_key})]"),
         None => format!("[⚲ Filter ({filter_key})]"),
     };
-    let (sort_short, filter_short) = (format!("[⇅ {sort_key}]"), format!("[⚲ {filter_key}]"));
+    let genres_short = format!("[♫ {genres_key}]");
+    let sort_short = format!("[⇅ {sort_key}]");
+    let filter_short = format!("[⚲ {filter_key}]");
     let room = area.width.saturating_sub(title_width + 2);
-    let width = |a: &str, b: &str| Span::raw(a).width() as u16 + 1 + Span::raw(b).width() as u16;
-    let Some((sort, filter)) = [
-        (&sort_full, &filter_full),
-        (&sort_short, &filter_full),
-        (&sort_short, &filter_short),
+    let width = |texts: &[&String]| {
+        texts
+            .iter()
+            .map(|t| Span::raw(t.as_str()).width() as u16)
+            .sum::<u16>()
+            + texts.len().saturating_sub(1) as u16
+    };
+    // the widest set that fits; the genres button goes first when space is short
+    let Some(texts) = [
+        vec![&genres_full, &sort_full, &filter_full],
+        vec![&genres_short, &sort_full, &filter_full],
+        vec![&genres_short, &sort_short, &filter_full],
+        vec![&genres_short, &sort_short, &filter_short],
+        vec![&sort_short, &filter_short],
     ]
     .into_iter()
-    .find(|(a, b)| width(a, b) <= room) else {
-        return; // too narrow: the sort / filter keys still work
+    .find(|texts| width(texts) <= room) else {
+        return; // too narrow: the keys still work
     };
-    let filter_width = Span::raw(filter.as_str()).width() as u16;
-    let sort_width = Span::raw(sort.as_str()).width() as u16;
-    let filter_x = area.x + area.width - 1 - filter_width;
-    let sort_x = filter_x - 1 - sort_width;
     let normal = Style::new().fg(ACCENT);
     let active = Style::new()
         .fg(Color::Black)
         .bg(ACCENT)
         .add_modifier(Modifier::BOLD);
     let filter_style = if view.is_filtered() { active } else { normal };
-    // a space between the two, over the border
-    frame.render_widget(
-        Paragraph::new(" "),
-        Rect::new(sort_x + sort_width, area.y, 1, 1),
-    );
-    for (x, w, text, style, target) in [
-        (sort_x, sort_width, sort, normal, Target::SortButton),
-        (
-            filter_x,
-            filter_width,
-            filter,
-            filter_style,
-            Target::FilterButton,
-        ),
-    ] {
+    let targets = [
+        Target::GenresButton,
+        Target::SortButton,
+        Target::FilterButton,
+    ];
+    let targets = &targets[3 - texts.len()..];
+    // right-aligned on the top border, a space between buttons
+    let mut x = area.x + area.width - 1 - width(&texts);
+    for (i, (text, target)) in texts.iter().zip(targets).enumerate() {
+        if i > 0 {
+            frame.render_widget(Paragraph::new(" "), Rect::new(x, area.y, 1, 1));
+            x += 1;
+        }
+        let w = Span::raw(text.as_str()).width() as u16;
+        let style = if *target == Target::FilterButton {
+            filter_style
+        } else {
+            normal
+        };
         let rect = Rect::new(x, area.y, w, 1);
         frame.render_widget(Paragraph::new(Span::styled(text.as_str(), style)), rect);
-        app.hits.push(rect, target);
+        app.hits.push(rect, *target);
+        x += w;
     }
 }
 
@@ -420,6 +434,31 @@ fn details_lines(item: &BaseItem) -> (Vec<Line<'static>>, Vec<DetailsLink>) {
             spans.push(Span::styled(format!(" (track {n})"), cyan));
         }
         lines.push(Line::from(spans));
+    }
+
+    // genres, each a link to what else is in it
+    let genre_links = item.genre_links();
+    if !genre_links.is_empty() {
+        let index = lines.len();
+        let label = "Genres: ";
+        let mut x = text_width(label);
+        let mut spans = vec![Span::styled(label, Style::new().fg(Color::Gray))];
+        for (i, genre) in genre_links.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(", ", Style::new().fg(Color::Gray)));
+                x += 2;
+            }
+            let width = text_width(&genre.name);
+            links.push((index, x, width, Target::GenreLink(LinkFrom::Selected, i)));
+            spans.push(Span::styled(genre.name.clone(), link(Style::new())));
+            x += width;
+        }
+        lines.push(Line::from(spans));
+    } else if !item.genres.is_empty() {
+        lines.push(Line::styled(
+            format!("Genres: {}", item.genres.join(", ")),
+            Style::new().fg(Color::Gray),
+        ));
     }
 
     let mut meta = Vec::new();
@@ -1390,7 +1429,12 @@ mod tests {
             "unchanged default\n{out}"
         );
         assert!(out.contains("[Ctrl+F Search]"), "{out}");
-        assert!(out.contains("[⇅ Name ↑ (F2)] [⚲ Filter (F3)]"), "{out}");
+        assert!(out.contains("[♫ e] [⇅ F2] [⚲ Filter (F3)]"), "{out}");
+        let wide = draw(&mut app, 200, 24);
+        assert!(
+            wide.contains("[♫ Genres (e)] [⇅ Name ↑ (F2)] [⚲ Filter (F3)]"),
+            "{wide}"
+        );
         assert!(out.contains("F1 help  Ctrl+Q quit"), "{out}");
 
         app.handle_action(Action::Play);
@@ -1408,8 +1452,15 @@ mod tests {
     #[test]
     fn list_header_has_sort_and_filter_buttons() {
         let mut app = movies_app();
+        let out = draw(&mut app, 200, 24);
+        assert!(
+            out.contains("[♫ Genres (e)] [⇅ Name ↑ (o)] [⚲ Filter (F)]"),
+            "{out}"
+        );
         let out = draw(&mut app, 110, 24);
-        assert!(out.contains("[⇅ Name ↑ (o)] [⚲ Filter (F)]"), "{out}");
+        assert!(out.contains("[♫ e] [⇅ o] [⚲ Filter (F)]"), "{out}");
+        let genres = app.hits.rect_of(Target::GenresButton).unwrap();
+        assert_eq!(app.hits.at(genres.x, genres.y), Some(Target::GenresButton));
         let sort = app.hits.rect_of(Target::SortButton).unwrap();
         let filter = app.hits.rect_of(Target::FilterButton).unwrap();
         assert_eq!(app.hits.at(sort.x + 1, sort.y), Some(Target::SortButton));
@@ -1427,6 +1478,8 @@ mod tests {
         app.menu = None;
         let out = draw(&mut app, 60, 24);
         assert!(out.contains("[⇅ o] [⚲ F]"), "{out}");
+        let out = draw(&mut app, 80, 24);
+        assert!(out.contains("[♫ e] [⇅ o] [⚲ F]"), "{out}");
         // the home screen has none
         let mut home = crate::tui::app::tests::started();
         let out = draw(&mut home, 110, 24);
@@ -1572,5 +1625,66 @@ mod tests {
         app.handle_action(Action::Help);
         let screen = draw(&mut app, 120, 60);
         assert!(!screen.contains("more"), "{screen}");
+    }
+
+    #[test]
+    fn genres_in_details_are_clickable() {
+        use crate::api::models::NameIdPair;
+        use crate::tui::hit::{ClickTracker, DOUBLE_CLICK};
+        use crate::tui::input::mouse_to_action;
+        let song = BaseItem {
+            id: "t1".into(),
+            name: "Song".into(),
+            item_type: Some("Audio".into()),
+            genres: vec!["Rock".into(), "Pop".into()],
+            genre_items: vec![
+                NameIdPair {
+                    name: "Rock".into(),
+                    id: "g1".into(),
+                },
+                NameIdPair {
+                    name: "Pop".into(),
+                    id: "g2".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut app = crate::tui::app::tests::showing(vec![song]);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Genres: Rock, Pop"), "{out}");
+        let mut clicks = ClickTracker::new(DOUBLE_CLICK);
+        for (i, name) in ["Rock", "Pop"].into_iter().enumerate() {
+            let target = Target::GenreLink(LinkFrom::Selected, i);
+            let rect = app.hits.rect_of(target).unwrap_or_else(|| panic!("{out}"));
+            assert_eq!(rect.width as usize, name.len(), "{name}");
+            let event = ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: rect.x + rect.width - 1,
+                row: rect.y,
+                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+            };
+            assert_eq!(
+                mouse_to_action(event, &app.hits, &mut clicks, std::time::Instant::now()),
+                Some(Action::GoToGenre(Some(LinkFrom::Selected), Some(i)))
+            );
+            clicks = ClickTracker::new(DOUBLE_CLICK);
+        }
+        // names without ids (older servers): shown, not clickable
+        let song = BaseItem {
+            id: "t1".into(),
+            name: "Song".into(),
+            genres: vec!["Jazz".into()],
+            ..Default::default()
+        };
+        let mut app = crate::tui::app::tests::showing(vec![song]);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Genres: Jazz"), "{out}");
+        assert!(
+            app.hits
+                .rect_of(Target::GenreLink(LinkFrom::Selected, 0))
+                .is_none()
+        );
     }
 }

@@ -19,6 +19,7 @@ config or behaviour; patch releases are bug fixes only.
 - [x] Navigate library → (series → season →) items; `Enter` opens, `Backspace` goes up
 - [x] Paginated item lists: `GET /Items?ParentId=…&StartIndex=…&Limit=…`
 - [x] Sorting and filters (name, date added, rating…; unplayed, favorites, genre), remembered per library
+- [x] Browse by genre (`e`), genres in details link to the genre (`E`)
 - [x] Details pane: overview, year, runtime, rating, played state
 - [x] Vim-style and arrow keys
 - [x] Configurable keybindings (`[keys]` in config.toml, see docs/KEYBINDINGS.md)

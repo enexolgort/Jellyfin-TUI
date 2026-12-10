@@ -80,6 +80,13 @@ order and `F` (or [⚲ Filter]) shows only unplayed / played items, favorites, o
 a genre. The server does the sorting, so it stays fast on large libraries, and
 the choice is remembered per library in `~/.local/share/jellyfin-tui/views.toml`.
 
+### Genres
+
+`e` (or [♫ Genres] on the list) lists the genres of the library you are in, or
+of the library selected on the home screen. Opening a genre shows its albums
+(music) or its films and series. The details pane shows an item's genres; click
+one, or press `E`, to open it (with several, `E` asks which).
+
 ### Media keys and status bars (Linux)
 
 jellyfin-tui registers as an MPRIS player (`org.mpris.MediaPlayer2.jellyfin_tui`),

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Extra fields requested for every browse query. User data (played, favorite,
 /// resume position) is requested with `enableUserData=true`: `UserData` is not a
 /// member of Jellyfin's `ItemFields` enum.
-pub const ITEM_FIELDS: &str = "Overview,ChildCount,PrimaryImageAspectRatio";
+pub const ITEM_FIELDS: &str = "Overview,ChildCount,PrimaryImageAspectRatio,Genres";
 
 /// Items requested per page.
 pub const PAGE_SIZE: u32 = 100;
@@ -186,6 +186,44 @@ pub fn genres_query(user_id: &str, parent_id: &str) -> Query {
     ]
 }
 
+/// Query for `GET /Genres`, a page at a time: the genres below `parent_id` as
+/// items (`Genre`, or `MusicGenre` in a music library), to browse them.
+pub fn genre_list_query(user_id: &str, parent_id: &str, start_index: u32, limit: u32) -> Query {
+    let mut query = genres_query(user_id, parent_id);
+    query.push(("enableImageTypes", "Primary".to_string()));
+    query.push(("imageTypeLimit", "1".to_string()));
+    paging(&mut query, start_index, limit);
+    query
+}
+
+/// What a genre lists: albums (music genres), films and series (others).
+pub const GENRE_ITEM_TYPES: &str = "MusicAlbum,Movie,Series";
+
+/// A genre to browse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenreQuery {
+    pub genre_id: String,
+    /// Limit to one library, when browsed from it.
+    pub parent_id: Option<String>,
+}
+
+/// Query for `GET /Items`: what belongs to a genre. A music genre's id only
+/// matches albums and a film genre's only films and series, so one list of
+/// types serves both.
+pub fn genre_items_query(user_id: &str, genre: &GenreQuery, start_index: u32, limit: u32) -> Query {
+    let mut query = common_query(user_id);
+    query.push(("genreIds", genre.genre_id.clone()));
+    query.push(("includeItemTypes", GENRE_ITEM_TYPES.to_string()));
+    query.push(("recursive", "true".to_string()));
+    if let Some(parent) = &genre.parent_id {
+        query.push(("parentId", parent.clone()));
+    }
+    paging(&mut query, start_index, limit);
+    query.push(("sortBy", "SortName".to_string()));
+    query.push(("sortOrder", "Ascending".to_string()));
+    query
+}
+
 /// Query for `GET /Shows/{seriesId}/Seasons`.
 /// Tracks of an album, in disc/track order.
 pub fn tracks_query(user_id: &str, album_id: &str, start_index: u32, limit: u32) -> Query {
@@ -257,6 +295,32 @@ impl Client {
             .execute_json(Method::GET, "Genres", &borrowed(&query), None)
             .await?;
         Ok(result.items.into_iter().map(|g| g.name).collect())
+    }
+
+    /// A page of the genres below `parent_id`, as items to open.
+    pub async fn genre_list(
+        &self,
+        user_id: &str,
+        parent_id: &str,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<ItemsResult<BaseItem>> {
+        let query = genre_list_query(user_id, parent_id, start_index, limit);
+        self.execute_json(Method::GET, "Genres", &borrowed(&query), None)
+            .await
+    }
+
+    /// A page of what belongs to a genre (albums, or films and series).
+    pub async fn genre_items(
+        &self,
+        user_id: &str,
+        genre: &GenreQuery,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<ItemsResult<BaseItem>> {
+        let query = genre_items_query(user_id, genre, start_index, limit);
+        self.execute_json(Method::GET, "Items", &borrowed(&query), None)
+            .await
     }
 
     /// All seasons of a series.
@@ -410,6 +474,44 @@ mod tests {
         let req = server.single_request();
         assert_eq!(req.query_param("parentId"), Some("lib1"));
         assert_eq!(req.query_param("userId"), Some("u1"));
+    }
+
+    #[test]
+    fn genre_queries() {
+        let q = genre_list_query("u1", "lib1", 100, 50);
+        assert_eq!(get(&q, "parentId"), Some("lib1"));
+        assert_eq!(get(&q, "startIndex"), Some("100"));
+        assert_eq!(get(&q, "limit"), Some("50"));
+        let in_library = GenreQuery {
+            genre_id: "g1".into(),
+            parent_id: Some("lib1".into()),
+        };
+        let q = genre_items_query("u1", &in_library, 0, 100);
+        assert_eq!(get(&q, "genreIds"), Some("g1"));
+        assert_eq!(get(&q, "includeItemTypes"), Some("MusicAlbum,Movie,Series"));
+        assert_eq!(get(&q, "recursive"), Some("true"));
+        assert_eq!(get(&q, "parentId"), Some("lib1"));
+        let anywhere = GenreQuery {
+            genre_id: "g2".into(),
+            parent_id: None,
+        };
+        assert_eq!(
+            get(&genre_items_query("u1", &anywhere, 0, 100), "parentId"),
+            None
+        );
+        assert!(ITEM_FIELDS.split(',').any(|f| f == "Genres"));
+    }
+
+    #[test]
+    fn genres_are_read_from_items() {
+        let item: BaseItem = serde_json::from_str(
+            r#"{"Id":"t1","Name":"Song","Type":"Audio","Genres":["Rock","Pop"],
+                "GenreItems":[{"Name":"Rock","Id":"g1"},{"Name":"Pop","Id":"g2"},{"Name":"","Id":"g3"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item.genres, ["Rock", "Pop"]);
+        let names: Vec<_> = item.genre_links().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Rock", "Pop"]);
     }
 
     #[test]

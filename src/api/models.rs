@@ -85,6 +85,10 @@ pub struct BaseItem {
     pub album_artists: Vec<NameIdPair>,
     /// Track artists with their ids (music).
     pub artist_items: Vec<NameIdPair>,
+    /// Genre names (needs the `Genres` field).
+    pub genres: Vec<String>,
+    /// Genres with their ids, to open a genre.
+    pub genre_items: Vec<NameIdPair>,
     /// Image type (`Primary`, `Backdrop`…) → cache tag. Needs `enableImageTypes`.
     pub image_tags: Option<std::collections::HashMap<String, String>>,
     /// Music: the album a track belongs to, and whether that album has a cover.
@@ -103,8 +107,6 @@ impl BaseItem {
             || self.item_type.as_deref() == Some("Photo")
     }
 
-    /// The item whose primary image represents this one: itself, else its album
-    /// (tracks rarely have their own cover), else its series (episodes, seasons).
     /// The artist to open from this item: the album artist, else a track artist.
     pub fn artist_link(&self) -> Option<&NameIdPair> {
         self.album_artists
@@ -122,6 +124,16 @@ impl BaseItem {
         Some((id, self.album.as_deref().unwrap_or("Album")))
     }
 
+    /// The genres that can be opened (with an id and a name).
+    pub fn genre_links(&self) -> Vec<&NameIdPair> {
+        self.genre_items
+            .iter()
+            .filter(|g| !g.id.is_empty() && !g.name.is_empty())
+            .collect()
+    }
+
+    /// The item whose primary image represents this one: itself, else its album
+    /// (tracks rarely have their own cover), else its series (episodes, seasons).
     pub fn image_item_id(&self) -> Option<&str> {
         if self.has_primary_image() {
             Some(&self.id)
