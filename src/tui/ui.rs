@@ -181,7 +181,13 @@ fn item_label(item: &BaseItem) -> String {
 
 fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::List && !app.show_help;
-    let title = app.level().map_or("Home".into(), |l| l.title.clone());
+    let mut title = app.level().map_or("Home".into(), |l| l.title.clone());
+    if let Some((count, ticks)) = app.list_summary() {
+        title.push_str(&format!(" · {count}"));
+        if ticks > 0 {
+            title.push_str(&format!(" · {}", format_runtime(ticks)));
+        }
+    }
     // " ▶ title " after the corner
     let title_width = Span::raw(format!(" ▶ {title} ")).width() as u16 + 1;
     let block = pane_block(title, focused);
@@ -469,7 +475,12 @@ fn details_lines(item: &BaseItem) -> (Vec<Line<'static>>, Vec<DetailsLink>) {
         meta.push(year.to_string());
     }
     if let Some(ticks) = item.run_time_ticks.filter(|t| *t > 0) {
-        meta.push(format_runtime(ticks));
+        // an album's or a playlist's running time is the sum of its contents
+        if matches!(item.item_type.as_deref(), Some("MusicAlbum" | "Playlist")) {
+            meta.push(format!("{} total", format_runtime(ticks)));
+        } else {
+            meta.push(format_runtime(ticks));
+        }
     }
     if let Some(rating) = item.community_rating {
         meta.push(format!("★ {rating:.1}"));
@@ -757,6 +768,14 @@ fn render_player(frame: &mut Frame, app: &mut App, area: Rect) {
         if app.queue.len() > 1 {
             title.push_str(&format!(" (+{})", app.queue.len() - 1));
         }
+    }
+    if let Some(left) = app.queue_left() {
+        // whole minutes, rounded up: "1m left" until the very end
+        let minutes = (left / 60.0).ceil() as i64;
+        title.push_str(&format!(
+            " · {} left",
+            format_runtime(minutes * 60 * TICKS_PER_SECOND)
+        ));
     }
     let focused = matches!(app.focus, Focus::Player(_)) && !app.show_help;
     let block = pane_block(title, focused);
@@ -1686,5 +1705,44 @@ mod tests {
                 .rect_of(Target::GenreLink(LinkFrom::Selected, 0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn totals_in_the_list_title_and_the_player() {
+        use crate::api::models::TICKS_PER_SECOND;
+        let tracks = (0..3)
+            .map(|i| BaseItem {
+                id: format!("t{i}"),
+                name: format!("Track {i}"),
+                item_type: Some("Audio".into()),
+                media_type: Some("Audio".into()),
+                run_time_ticks: Some(180 * TICKS_PER_SECOND),
+                album_id: Some("al1".into()),
+                index_number: Some(i),
+                ..Default::default()
+            })
+            .collect();
+        let mut app = crate::tui::app::tests::showing(tracks);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("Movies · 3 tracks · 9m"), "{out}");
+        app.handle_action(Action::Play);
+        let np = app.now_playing.as_mut().unwrap();
+        np.duration = Some(180.0);
+        np.position = 61.0;
+        let out = draw(&mut app, 110, 30);
+        // 119 s + 2 × 180 s = 7 min 59 s → rounded up
+        assert!(out.contains("(+1) · 8m left"), "{out}");
+
+        let album = BaseItem {
+            id: "al1".into(),
+            name: "Blue Album".into(),
+            item_type: Some("MusicAlbum".into()),
+            is_folder: Some(true),
+            run_time_ticks: Some(3125 * TICKS_PER_SECOND),
+            ..Default::default()
+        };
+        let mut app = crate::tui::app::tests::showing(vec![album]);
+        let out = draw(&mut app, 110, 30);
+        assert!(out.contains("52m total"), "{out}");
     }
 }

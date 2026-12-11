@@ -679,6 +679,45 @@ impl App {
         level.items.get(level.selected)
     }
 
+    /// For an album, a season or a list of songs, once all of it is loaded:
+    /// `12 tracks` and the total running time in ticks (0 when unknown).
+    pub fn list_summary(&self) -> Option<(String, i64)> {
+        let level = self.level()?;
+        if level.items.is_empty() || level.has_more() {
+            return None;
+        }
+        let (one, many) = match &level.source {
+            Source::Tracks { .. } => ("track", "tracks"),
+            Source::Episodes { .. } => ("episode", "episodes"),
+            Source::Children { .. } if level.items.iter().all(is_audio) => ("track", "tracks"),
+            _ => return None,
+        };
+        let n = level.items.len();
+        let ticks = level
+            .items
+            .iter()
+            .filter_map(|i| i.run_time_ticks)
+            .filter(|t| *t > 0)
+            .sum();
+        Some((format!("{n} {}", if n == 1 { one } else { many }), ticks))
+    }
+
+    /// Seconds until the queue runs out (the rest of the current item and
+    /// everything after it); `None` without a queue, when repeating, or when a
+    /// duration is unknown.
+    pub fn queue_left(&self) -> Option<f64> {
+        let np = self.now_playing.as_ref()?;
+        if self.queue.is_empty() || self.repeat != Repeat::Off {
+            return None;
+        }
+        let mut left = (np.duration? - np.position).max(0.0);
+        for item in &self.queue {
+            let ticks = item.run_time_ticks.filter(|t| *t > 0)?;
+            left += ticks as f64 / TICKS_PER_SECOND as f64;
+        }
+        Some(left)
+    }
+
     pub fn breadcrumb(&self) -> String {
         self.stack
             .iter()
@@ -3855,5 +3894,60 @@ pub mod tests {
                 .is_empty()
         );
         assert!(app.status.as_ref().unwrap().text.contains("No genre"));
+    }
+
+    fn timed_track(i: usize) -> BaseItem {
+        BaseItem {
+            run_time_ticks: Some(180 * TICKS_PER_SECOND), // 3 minutes
+            ..track(i)
+        }
+    }
+
+    #[test]
+    fn list_summary_counts_and_totals_songs_once_loaded() {
+        let app = showing((0..3).map(timed_track).collect());
+        let (count, ticks) = app.list_summary().unwrap();
+        assert_eq!(count, "3 tracks");
+        assert_eq!(ticks, 540 * TICKS_PER_SECOND);
+        // one track, no durations: just the count
+        let app = showing(vec![track(0)]);
+        assert_eq!(app.list_summary(), Some(("1 track".into(), 0)));
+        // not everything loaded yet: no total
+        let mut app = started();
+        let fx = app.handle_action(Action::Open);
+        deliver(
+            &mut app,
+            fx,
+            ItemsResult {
+                items: (0..3).map(timed_track).collect(),
+                total_record_count: 300,
+            },
+        );
+        assert_eq!(app.list_summary(), None);
+        // a film library: not summed
+        assert_eq!(showing(vec![movie(1), movie(2)]).list_summary(), None);
+    }
+
+    #[test]
+    fn queue_left_adds_the_rest_of_the_queue() {
+        let mut app = showing((0..3).map(timed_track).collect());
+        assert_eq!(app.queue_left(), None, "nothing playing");
+        app.handle_action(Action::Play);
+        // the track's own duration until the player reports
+        assert_eq!(app.queue_left(), Some(3.0 * 180.0));
+        let np = app.now_playing.as_mut().unwrap();
+        np.duration = Some(180.0);
+        np.position = 60.0;
+        assert_eq!(app.queue_left(), Some(120.0 + 2.0 * 180.0));
+        // repeating never runs out
+        app.repeat = Repeat::All;
+        assert_eq!(app.queue_left(), None);
+        app.repeat = Repeat::Off;
+        // a queued item without a duration: unknown
+        app.queue[1].run_time_ticks = None;
+        assert_eq!(app.queue_left(), None);
+        // the last item: the player already shows its time
+        app.queue.clear();
+        assert_eq!(app.queue_left(), None);
     }
 }

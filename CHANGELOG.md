@@ -13,6 +13,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Genres in the details pane (songs, albums, films…): each name opens the
   genre. `E` does the same from the keyboard, with a menu when there are
   several. Both keys can be changed (`genres`, `go_to_genre`).
+- Total durations: an album, a season or a list of songs shows its track count
+  and total length in the list title (`Blue Album · 12 tracks · 52m`) once
+  fully loaded; the player bar shows how long the queue has left
+  (`· 48m left`, not while repeating); albums and playlists show `52m total`
+  in their details.
 
 ## [0.8.0] - 2026-12-10
 
