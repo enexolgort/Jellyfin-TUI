@@ -537,6 +537,7 @@ pub enum AppEvent {
         result: Result<TrackChoices, String>,
     },
     /// A command from outside the terminal (media keys, status bar).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // sent by MPRIS, Linux-only
     Remote(Remote),
     Genres {
         parent_id: String,
@@ -1300,8 +1301,8 @@ impl App {
         vec![Effect::Control(control)]
     }
 
-    /// Stop the player; `after` decides what happens when it has stopped.
     /// Playback as other apps should see it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // MPRIS is Linux-only
     pub fn media_state(&self) -> MediaState {
         let track = self.now_playing.as_ref().map(|np| {
             let item = &np.item;
@@ -1385,6 +1386,7 @@ impl App {
         }
     }
 
+    /// Stop the player; `after` decides what happens when it has stopped.
     fn stop_with(&mut self, after: AfterStop) -> Vec<Effect> {
         if self.now_playing.is_none() {
             self.info("Nothing is playing");

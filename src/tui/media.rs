@@ -1,6 +1,9 @@
 //! What the rest of the desktop sees of playback (MPRIS on Linux): a plain
 //! snapshot built from the app state, and the commands that come back.
 
+// Only the MPRIS server (Linux) builds and reads these.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use super::app::Repeat;
 
 /// The playing item as other apps should show it.

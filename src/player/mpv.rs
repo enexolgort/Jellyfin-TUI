@@ -263,6 +263,19 @@ mod tests {
             .unwrap();
         ipc.observe_defaults().await.unwrap();
         ipc.set_pause(true).await.unwrap();
+        // The pause change is observed (wait for it: some mpv versions drop
+        // pending notifications when told to quit).
+        let saw_pause = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = events.recv().await {
+                if ev == PlayerEvent::Pause(true) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_pause, "no pause notification");
         // With no file loaded, seeking fails cleanly.
         assert!(
             ipc.request(MpvCommand::Seek {
@@ -273,16 +286,14 @@ mod tests {
             .is_err()
         );
         ipc.quit().await.unwrap();
-        // The pause change is observed, and the event stream ends when mpv exits.
-        let mut saw_pause = false;
+        // The event stream ends when mpv exits.
         let closed = loop {
             match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
-                Ok(Some(ev)) => saw_pause |= ev == PlayerEvent::Pause(true),
+                Ok(Some(_)) => {}
                 Ok(None) => break true,
                 Err(_) => break false,
             }
         };
-        assert!(saw_pause);
         assert!(closed, "event stream did not end after quit");
         child.wait().await.unwrap();
         let _ = std::fs::remove_file(socket);
